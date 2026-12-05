@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <SDL2/SDL.h>
 #include <chiaki/log.h>
 #include "config.h"
@@ -33,3 +34,13 @@ void ui_render_stats_overlay(SDL_Renderer *renderer, const char *text);
 
 // Draw temporary pop up at launch for stats overlay
 void ui_render_hint(SDL_Renderer *r, const char *text, float opacity);
+
+// The remote's Back key as SDL-webOS reports it (SDL_SCANCODE_WEBOS_BACK = 482,
+// keycode 0x400001E2), standard SDL "AC Back", or Escape (which input.c sends
+// for Circle on the controller in menus).  Back only reaches the app because
+// main.c claims it with SDL_WEBOS_ACCESS_POLICY_KEYS_BACK.
+static inline bool ui_is_back_key(const SDL_Keysym *k)
+{
+    return k->scancode == (SDL_Scancode)482 ||
+           k->sym == SDLK_AC_BACK || k->sym == SDLK_ESCAPE;
+}

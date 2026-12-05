@@ -1040,9 +1040,7 @@ static bool handle_cancel_event(const SDL_Event *ev)
         g_should_exit = true;
         return true;
     }
-    if (ev->type == SDL_KEYDOWN &&
-        (ev->key.keysym.sym == (SDL_Keycode)1073742094 ||   // WEBOS_KEY_BACK
-         ev->key.keysym.sym == SDLK_ESCAPE)) {
+    if (ev->type == SDL_KEYDOWN && ui_is_back_key(&ev->key.keysym)) {
         app_log_always("[APP] Back pressed - returning to the main menu\n");
         g_back_to_menu = true;
         return true;
@@ -1704,9 +1702,7 @@ int main(int argc, char *argv[])
                 // menu (not forwarded to the PS5).  All gamepad buttons are
                 // handled in input.c's evdev reader thread via EVIOCGRAB — the
                 // system never sees them.
-                if (ev.type == SDL_KEYDOWN &&
-                    (ev.key.keysym.sym == (SDL_Keycode)1073742094 ||  // WEBOS_KEY_BACK
-                     ev.key.keysym.sym == SDLK_ESCAPE))
+                if (ev.type == SDL_KEYDOWN && ui_is_back_key(&ev.key.keysym))
                 {
                     app_log_always("[APP] Remote Back - ending stream, back to the main menu\n");
                     g_back_to_menu  = true;
@@ -1753,6 +1749,9 @@ int main(int argc, char *argv[])
                         continue;
                     }
                 }
+                if (ev.type == SDL_KEYDOWN && !ev.key.repeat)
+                    app_log("[KEY] Remote key during stream: sym=%d scancode=%d\n",
+                            (int)ev.key.keysym.sym, (int)ev.key.keysym.scancode);
                 input_handle_event(&ev, input_ctx, &g_session);
             }
 

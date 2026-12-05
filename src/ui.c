@@ -44,7 +44,6 @@
 /* webOS remote keys we can actually use inside this native SDL UI.
  * BACK is often intercepted by webOS before SDL sees it on newer TVs,
  * so RED is offered as an in-app fallback "Return" key. */
-#define WEBOS_KEY_BACK 1073742094
 #define WEBOS_KEY_RED  403
 
 /* ── Colour palette (R,G,B,A) ─────────────────────────────────────────────── */
@@ -1333,7 +1332,7 @@ static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg,
             if (ev.type == SDL_QUIT) { wants_exit = true; continue; }
             if (ev.type == SDL_KEYDOWN) {
                 SDL_Keycode sym = ev.key.keysym.sym;
-                if (sym == SDLK_ESCAPE || sym == WEBOS_KEY_BACK || sym == WEBOS_KEY_RED) { wants_exit = true; continue; }
+                if (ui_is_back_key(&ev.key.keysym) || sym == WEBOS_KEY_RED) { wants_exit = true; continue; }
 
                 if      (sym == SDLK_UP   && focus > 0)          focus--;
                 else if (sym == SDLK_DOWN && focus < SET_RETURN) focus++;
@@ -1459,7 +1458,7 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
                 /* Back key: close keypad if open, otherwise exit launcher
                  * on a second press within 3 s. */
                 if (sym == SDLK_AC_HOME) return UI_RESULT_QUIT;
-                if (sym == SDLK_ESCAPE || sym == WEBOS_KEY_BACK || sym == WEBOS_KEY_RED) {
+                if (ui_is_back_key(&ev.key.keysym) || sym == WEBOS_KEY_RED) {
                     if (ev.key.repeat) continue;
                     if (editing) { editing = false; focus = 0; continue; }
                     if (exit_armed && SDL_GetTicks() - exit_armed_at < 3000)

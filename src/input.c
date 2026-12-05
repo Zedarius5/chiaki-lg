@@ -52,7 +52,6 @@
 #define WEBOS_KEY_LEFT      1073741904
 #define WEBOS_KEY_RIGHT     1073741903
 #define WEBOS_KEY_OK        13
-#define WEBOS_KEY_BACK      1073742094
 #define WEBOS_KEY_RED       403
 #define WEBOS_KEY_GREEN     404
 #define WEBOS_KEY_YELLOW    405
@@ -1553,7 +1552,7 @@ void input_ds_reset(InputContext *ctx)
 // ── TV remote handler (SDL keyboard events only) ───────────────────────────────
 // Gamepad events are handled entirely in evdev_reader() above.
 // This function only processes SDL_KEYDOWN/KEYUP from the TV remote.
-// WEBOS_KEY_BACK is intentionally absent — it exits the app (handled in main.c).
+// Back is intentionally absent — main.c handles it (back to the main menu).
 void input_handle_event(SDL_Event *ev, InputContext *ctx, ChiakiSession *session)
 {
     if (!ctx) return;
