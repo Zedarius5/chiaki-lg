@@ -89,8 +89,10 @@ typedef enum {
     LAYOUT_XBOX_WEBOS,
     // A Sony controller (DualSense, or DS4 on some kernels) handled by the
     // kernel's generic HID driver — common on TVs whose kernel predates the
-    // DualSense driver (Linux 5.12).  Buttons are numbered BTN_TRIGGER (0x120)
-    // upward in Sony's report order; right stick on ABS_Z/RZ, L2/R2 on ABS_RX/RY.
+    // DualSense driver (Linux 5.12).  Buttons are numbered upward from a base
+    // code in Sony's report order (base is BTN_GAMEPAD/0x130 when the device
+    // describes itself as a gamepad, BTN_TRIGGER/0x120 as a joystick); right
+    // stick on ABS_Z/RZ, L2/R2 on ABS_RX/RY.
     LAYOUT_SONY_GENERIC,
 } PadLayout;
 
@@ -108,6 +110,7 @@ typedef struct {
     char path[64];
     char name[128];
     PadLayout layout;
+    uint16_t  btn_base;   // LAYOUT_SONY_GENERIC: code of the first button (Square)
     int  abs_min[ABS_CNT];
     int  abs_max[ABS_CNT];
     ChordState chord;
@@ -182,31 +185,32 @@ static bool apply_key_event(ChiakiControllerState *st, GamepadDev *pad,
     ChordState *ch = &pad->chord;
 
     // ── Sony controller on the generic HID driver ────────────────────────────
-    // Buttons arrive as BTN_TRIGGER + index, in the order of Sony's report:
+    // Buttons arrive as btn_base + index, in the order of Sony's report:
     // Square, Cross, Circle, Triangle, L1, R1, L2, R2, Create/Share, Options,
     // L3, R3, PS, Touchpad click, Mute.
     if (pad->layout == LAYOUT_SONY_GENERIC) {
         static const uint32_t SONY_GENERIC_MAP[] = {
-            CHIAKI_CONTROLLER_BUTTON_BOX,       // 0x120 Square
-            CHIAKI_CONTROLLER_BUTTON_CROSS,     // 0x121 Cross
-            CHIAKI_CONTROLLER_BUTTON_MOON,      // 0x122 Circle
-            CHIAKI_CONTROLLER_BUTTON_PYRAMID,   // 0x123 Triangle
-            CHIAKI_CONTROLLER_BUTTON_L1,        // 0x124
-            CHIAKI_CONTROLLER_BUTTON_R1,        // 0x125
-            0,                                  // 0x126 L2 (analog axis used)
-            0,                                  // 0x127 R2 (analog axis used)
-            CHIAKI_CONTROLLER_BUTTON_SHARE,     // 0x128 Create / Share
-            CHIAKI_CONTROLLER_BUTTON_OPTIONS,   // 0x129
-            CHIAKI_CONTROLLER_BUTTON_L3,        // 0x12a
-            CHIAKI_CONTROLLER_BUTTON_R3,        // 0x12b
-            CHIAKI_CONTROLLER_BUTTON_PS,        // 0x12c
-            CHIAKI_CONTROLLER_BUTTON_TOUCHPAD,  // 0x12d touchpad click
-            0,                                  // 0x12e Mute (not sent)
+            CHIAKI_CONTROLLER_BUTTON_BOX,       // +0  Square
+            CHIAKI_CONTROLLER_BUTTON_CROSS,     // +1  Cross
+            CHIAKI_CONTROLLER_BUTTON_MOON,      // +2  Circle
+            CHIAKI_CONTROLLER_BUTTON_PYRAMID,   // +3  Triangle
+            CHIAKI_CONTROLLER_BUTTON_L1,        // +4
+            CHIAKI_CONTROLLER_BUTTON_R1,        // +5
+            0,                                  // +6  L2 (analog axis used)
+            0,                                  // +7  R2 (analog axis used)
+            CHIAKI_CONTROLLER_BUTTON_SHARE,     // +8  Create / Share
+            CHIAKI_CONTROLLER_BUTTON_OPTIONS,   // +9
+            CHIAKI_CONTROLLER_BUTTON_L3,        // +10
+            CHIAKI_CONTROLLER_BUTTON_R3,        // +11
+            CHIAKI_CONTROLLER_BUTTON_PS,        // +12
+            CHIAKI_CONTROLLER_BUTTON_TOUCHPAD,  // +13 touchpad click
+            0,                                  // +14 Mute (not sent)
         };
-        if (code < BTN_TRIGGER ||
-            code >= BTN_TRIGGER + sizeof(SONY_GENERIC_MAP) / sizeof(SONY_GENERIC_MAP[0]))
+        uint16_t base = pad->btn_base;
+        if (code < base ||
+            code >= base + sizeof(SONY_GENERIC_MAP) / sizeof(SONY_GENERIC_MAP[0]))
             return false;
-        uint32_t b = SONY_GENERIC_MAP[code - BTN_TRIGGER];
+        uint32_t b = SONY_GENERIC_MAP[code - base];
         if (!b)
             return false;
         if (pressed) st->buttons |= b;
@@ -490,7 +494,8 @@ static bool first_sighting(InputContext *ctx, const char *path, const char *name
 // ── Decide whether an evdev node is a gamepad, and which layout it uses ───────
 // Always logs its reasoning (once per device) so a missing controller can be
 // diagnosed from /tmp/chiaki.log at the default log level.
-static bool classify_gamepad(int fd, const char *name, bool log_it, PadLayout *layout)
+static bool classify_gamepad(int fd, const char *name, bool log_it,
+                             PadLayout *layout, uint16_t *btn_base)
 {
     struct input_id id;
     memset(&id, 0, sizeof(id));
@@ -508,12 +513,17 @@ static bool classify_gamepad(int fd, const char *name, bool log_it, PadLayout *l
     bool has_trigger = EVDEV_BITS_TEST(keybits, BTN_TRIGGER);
     bool has_sticks  = EVDEV_BITS_TEST(absbits, ABS_X) && EVDEV_BITS_TEST(absbits, ABS_Y);
     bool has_gas     = EVDEV_BITS_TEST(absbits, 9) || EVDEV_BITS_TEST(absbits, 10);
+    // BTN_C (0x132) and BTN_Z (0x135) are never produced by the dedicated
+    // PlayStation drivers; seeing them on a Sony device means the generic HID
+    // driver is numbering Sony's buttons from BTN_GAMEPAD in report order.
+    bool has_c_or_z  = EVDEV_BITS_TEST(keybits, 0x132) || EVDEV_BITS_TEST(keybits, 0x135);
+    bool is_sony     = (id.vendor == SONY_VENDOR_ID);
 
     if (log_it)
         app_log_always("[INPUT] Device \"%s\" vendor=%04x product=%04x "
-                       "south=%d trigger=%d sticks=%d gas/brake=%d\n",
+                       "south=%d trigger=%d c/z=%d sticks=%d gas/brake=%d\n",
                        name, id.vendor, id.product,
-                       has_south, has_trigger, has_sticks, has_gas);
+                       has_south, has_trigger, has_c_or_z, has_sticks, has_gas);
 
     // Skip the virtual LGE/LG mirrored devices that webOS hidd creates.
     // These are system-managed views of the physical controller; hidd still
@@ -530,10 +540,15 @@ static bool classify_gamepad(int fd, const char *name, bool log_it, PadLayout *l
         return false;
     }
 
-    if (has_south) {
+    *btn_base = 0;
+    if (is_sony && has_south && has_c_or_z) {
+        *layout   = LAYOUT_SONY_GENERIC;     // generic HID, gamepad numbering
+        *btn_base = BTN_SOUTH;               // 0x130 = BTN_GAMEPAD
+    } else if (is_sony && !has_south && has_trigger) {
+        *layout   = LAYOUT_SONY_GENERIC;     // generic HID, joystick numbering
+        *btn_base = BTN_TRIGGER;             // 0x120
+    } else if (has_south) {
         *layout = has_gas ? LAYOUT_XBOX_WEBOS : LAYOUT_STANDARD;
-    } else if (has_trigger && id.vendor == SONY_VENDOR_ID) {
-        *layout = LAYOUT_SONY_GENERIC;
     } else {
         if (log_it) app_log_always("[INPUT]   -> skipped: unrecognised button layout\n");
         return false;
@@ -598,8 +613,9 @@ static void scan_gamepads(InputContext *ctx)
         ioctl(fd, EVIOCGNAME(sizeof(devname) - 1), devname);
 
         PadLayout layout = LAYOUT_STANDARD;
+        uint16_t  btn_base = 0;
         bool log_it = first_sighting(ctx, path, devname);
-        if (!classify_gamepad(fd, devname, log_it, &layout)) { close(fd); continue; }
+        if (!classify_gamepad(fd, devname, log_it, &layout, &btn_base)) { close(fd); continue; }
 
         GamepadDev *pad = free_slot(ctx);
         if (!pad) {
@@ -610,7 +626,8 @@ static void scan_gamepads(InputContext *ctx)
         }
 
         memset(pad, 0, sizeof(*pad));
-        pad->layout = layout;
+        pad->layout   = layout;
+        pad->btn_base = btn_base;
         snprintf(pad->name, sizeof(pad->name), "%s", devname);
 
         // Read axis ranges for proper normalization
