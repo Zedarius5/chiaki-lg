@@ -1,0 +1,84 @@
+name: Build webOS IPK
+
+# Builds the installable .ipk on GitHub's servers, so no Linux machine or
+# webOS toolchain is needed locally.
+#  - Every push / pull request: the .ipk is attached to the run as an artifact.
+#  - Pushing a tag like v0.2.0: a GitHub Release is created with the .ipk and
+#    its SHA-256 checksum, so anyone can confirm the download matches this code.
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # only used to publish releases on tag pushes
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out chiaki-lg
+        uses: actions/checkout@v4
+        with:
+          path: chiaki-lg
+
+      - name: Check out chiaki-ng (upstream protocol library)
+        run: |
+          git clone --depth 1 https://github.com/streetpea/chiaki-ng.git chiaki-ng
+          echo "chiaki-ng commit: $(git -C chiaki-ng rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config python3-pip
+          pip3 install --break-system-packages nanopb protobuf
+          npm install -g @webos-tools/cli   # provides ares-package
+
+      - name: Install webOS cross-compiler
+        run: |
+          curl -fsSL -o /tmp/toolchain.tar.gz \
+            https://github.com/openlgtv/buildroot-nc4/releases/latest/download/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz
+          tar -xzf /tmp/toolchain.tar.gz -C "$HOME"
+          "$HOME/arm-webos-linux-gnueabi_sdk-buildroot/relocate-sdk.sh"
+          echo "TOOLCHAIN_DIR=$HOME/arm-webos-linux-gnueabi_sdk-buildroot" >> "$GITHUB_ENV"
+
+      # Cross-compiled dependencies (OpenSSL, FFmpeg, cURL, ...) take most of
+      # the build time; reuse them while build-webos.sh is unchanged.
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: /tmp/webos-staging
+          key: webos-staging-${{ hashFiles('chiaki-lg/build-webos.sh') }}
+
+      - name: Build
+        working-directory: chiaki-lg
+        run: ./build-webos.sh ../chiaki-ng
+
+      - name: Checksum
+        working-directory: chiaki-lg/build-webos
+        run: |
+          ls *.ipk
+          sha256sum *.ipk | tee SHA256SUMS.txt
+          { echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: chiaki-lg-ipk
+          path: |
+            chiaki-lg/build-webos/*.ipk
+            chiaki-lg/build-webos/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            chiaki-lg/build-webos/*.ipk
+            chiaki-lg/build-webos/SHA256SUMS.txt
