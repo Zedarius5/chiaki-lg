@@ -15,6 +15,7 @@
 #include <sys/select.h>
 #include <time.h>
 #include <linux/input.h>
+#include <linux/hidraw.h>
 
 // ── Fallback defines for old kernel headers (pre-3.16 webOS sysroot) ──────────
 // These gamepad layout aliases were added in Linux 3.16.
@@ -430,10 +431,79 @@ static void *evdev_reader(void *arg)
             if (ctx->pads[i].fd < 0) continue;
             if (!FD_ISSET(ctx->pads[i].fd, &rfds)) continue;
 
-            struct input_event ev;
-            ssize_t n = read(ctx->pads[i].fd, &ev, sizeof(ev));
-            if (n < 0) {
-                if (errno == EAGAIN || errno == EINTR) continue;
+            // Drain everything the controller has queued, applying it to the
+            // shared state, and send ONE complete update per hardware report
+            // (EV_SYN/SYN_REPORT).  Previously only one event was read per
+            // wakeup and each axis change was sent on its own, so the PS5
+            // briefly saw half-updated stick positions.
+            bool dirty = false;
+            bool disconnected = false;
+            struct input_event evs[64];
+            for (;;) {
+                ssize_t n = read(ctx->pads[i].fd, evs, sizeof(evs));
+                if (n < 0) {
+                    if (errno != EAGAIN && errno != EINTR)
+                        disconnected = true;
+                    break;
+                }
+                if (n == 0)
+                    break;
+                int count = (int)(n / (ssize_t)sizeof(struct input_event));
+                for (int e = 0; e < count; e++) {
+                    struct input_event *ev = &evs[e];
+
+                    if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
+                        if (dirty) {
+                            pthread_mutex_lock(&ctx->state_mutex);
+                            ChiakiControllerState snap = ctx->state;
+                            pthread_mutex_unlock(&ctx->state_mutex);
+                            if (ctx->session)
+                                chiaki_session_set_controller_state(ctx->session, &snap);
+                            dirty = false;
+                        }
+                        continue;
+                    }
+
+                    pthread_mutex_lock(&ctx->state_mutex);
+                    if (ev->type == EV_KEY)
+                        dirty |= apply_key_event(&ctx->state, &ctx->pads[i], ev->code, ev->value);
+                    else if (ev->type == EV_ABS) {
+                        apply_abs_event(&ctx->state, &ctx->pads[i], ev->code, ev->value);
+                        dirty = true;
+                    }
+                    pthread_mutex_unlock(&ctx->state_mutex);
+
+                    // Deferred tap release (Select/Start chord logic): the
+                    // press must reach the PS5 before the release, so send
+                    // both right away instead of waiting for the report end.
+                    if (ctx->pads[i].chord.tap_pending) {
+                        pthread_mutex_lock(&ctx->state_mutex);
+                        ChiakiControllerState pressed_snap = ctx->state;
+                        ctx->state.buttons &= ~ctx->pads[i].chord.tap_pending;
+                        ctx->pads[i].chord.tap_pending = 0;
+                        ChiakiControllerState released_snap = ctx->state;
+                        pthread_mutex_unlock(&ctx->state_mutex);
+                        if (ctx->session) {
+                            chiaki_session_set_controller_state(ctx->session, &pressed_snap);
+                            chiaki_session_set_controller_state(ctx->session, &released_snap);
+                        }
+                        dirty = false;
+                    }
+                }
+                if (n < (ssize_t)sizeof(evs))
+                    break;   // queue drained
+            }
+
+            // A report cut off mid-way still gets delivered.
+            if (dirty && !disconnected) {
+                pthread_mutex_lock(&ctx->state_mutex);
+                ChiakiControllerState snap = ctx->state;
+                pthread_mutex_unlock(&ctx->state_mutex);
+                if (ctx->session)
+                    chiaki_session_set_controller_state(ctx->session, &snap);
+            }
+
+            if (disconnected) {
                 app_log_always("[INPUT] Gamepad \"%s\" disconnected\n", ctx->pads[i].name);
                 close(ctx->pads[i].fd);
                 ctx->pads[i].fd = -1;
@@ -444,32 +514,6 @@ static void *evdev_reader(void *arg)
                 pthread_mutex_unlock(&ctx->state_mutex);
                 if (ctx->session)
                     chiaki_session_set_controller_state(ctx->session, &idle);
-                continue;
-            }
-            if (n != sizeof(ev)) continue;
-
-            bool changed = false;
-            pthread_mutex_lock(&ctx->state_mutex);
-
-            if      (ev.type == EV_KEY) { changed = apply_key_event(&ctx->state, &ctx->pads[i], ev.code, ev.value); }
-            else if (ev.type == EV_ABS) { apply_abs_event(&ctx->state, &ctx->pads[i], ev.code, ev.value); changed = true; }
-
-            ChiakiControllerState snap = ctx->state;
-            pthread_mutex_unlock(&ctx->state_mutex);
-
-            if (changed && ctx->session)
-                chiaki_session_set_controller_state(ctx->session, &snap);
-
-            // Handle deferred tap release: button was tapped+released while
-            // still pending — we sent the press above, now immediately release.
-            if (ctx->pads[i].chord.tap_pending) {
-                pthread_mutex_lock(&ctx->state_mutex);
-                ctx->state.buttons &= ~ctx->pads[i].chord.tap_pending;
-                ctx->pads[i].chord.tap_pending = 0;
-                ChiakiControllerState snap2 = ctx->state;
-                pthread_mutex_unlock(&ctx->state_mutex);
-                if (ctx->session)
-                    chiaki_session_set_controller_state(ctx->session, &snap2);
             }
         }
     }
@@ -656,6 +700,46 @@ static void scan_gamepads(InputContext *ctx)
     closedir(dir);
 }
 
+// ── Raw HID access probe (diagnostic only) ─────────────────────────────────────
+// DualSense trigger effects and rumble need output reports written straight
+// to the controller through /dev/hidraw*.  Whether the app may open those
+// nodes depends on the TV, so log what is there and whether it can be opened
+// for writing.  Nothing is written to the device here.
+static void log_hidraw_access(void)
+{
+    DIR *dir = opendir("/dev");
+    if (!dir) return;
+    int found = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strncmp(ent->d_name, "hidraw", 6) != 0) continue;
+        found++;
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/%s", ent->d_name);
+
+        int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            int rd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            app_log_always("[HIDRAW] %s: cannot open read/write (%s)%s\n", path,
+                           strerror(errno), rd >= 0 ? ", read-only OK" : "");
+            if (rd >= 0) close(rd);
+            continue;
+        }
+        struct hidraw_devinfo info;
+        memset(&info, 0, sizeof(info));
+        char name[128] = {0};
+        ioctl(fd, HIDIOCGRAWINFO, &info);
+        ioctl(fd, HIDIOCGRAWNAME(sizeof(name) - 1), name);
+        app_log_always("[HIDRAW] %s: read/write OK - \"%s\" bus=%u vendor=%04x product=%04x\n",
+                       path, name, info.bustype,
+                       (unsigned)(uint16_t)info.vendor, (unsigned)(uint16_t)info.product);
+        close(fd);
+    }
+    closedir(dir);
+    if (!found)
+        app_log_always("[HIDRAW] No /dev/hidraw* devices visible to the app\n");
+}
+
 // ── Public API ─────────────────────────────────────────────────────────────────
 
 InputContext *input_init(void)
@@ -671,6 +755,7 @@ InputContext *input_init(void)
         ctx->pads[i].fd = -1;
 
     scan_gamepads(ctx);
+    log_hidraw_access();
     bool any = false;
     for (int i = 0; i < ctx->num_pads; i++)
         if (ctx->pads[i].fd >= 0) any = true;
