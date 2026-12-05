@@ -138,6 +138,11 @@ struct InputContext {
     volatile bool running;
 
     ChiakiSession *session;
+
+    // Menu support: button bits from the last delivered state (to spot new
+    // presses) and a running count of presses, read by input_button_presses().
+    uint32_t      prev_buttons;
+    volatile unsigned press_count;
 };
 
 // ── Normalize evdev ABS value → int16 ─────────────────────────────────────────
@@ -386,6 +391,47 @@ static void apply_abs_event(ChiakiControllerState *st, GamepadDev *pad,
 
 static void scan_gamepads(InputContext *ctx);
 
+// Push a key press into SDL's queue so menus can be driven by the gamepad.
+// SDL_PushEvent is safe to call from this thread.
+static void push_menu_key(SDL_Keycode sym)
+{
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_KEYDOWN;
+    ev.key.state = SDL_PRESSED;
+    ev.key.keysym.sym = sym;
+    SDL_PushEvent(&ev);
+    ev.type = SDL_KEYUP;
+    ev.key.state = SDL_RELEASED;
+    SDL_PushEvent(&ev);
+}
+
+// Deliver a controller state.  During a stream it goes to the PS5.  Either way
+// new button presses are counted, and when no stream is running the D-pad,
+// Cross and Circle become arrow keys, Enter and Escape for the menus.  (The
+// app holds the controller exclusively, so webOS can't do this for us.)
+static void deliver_state(InputContext *ctx, ChiakiControllerState *snap)
+{
+    ChiakiSession *session = ctx->session;
+    if (session)
+        chiaki_session_set_controller_state(session, snap);
+
+    uint32_t pressed = snap->buttons & ~ctx->prev_buttons;
+    ctx->prev_buttons = snap->buttons;
+    if (!pressed)
+        return;
+    ctx->press_count++;
+
+    if (session)
+        return;
+    if (pressed & CHIAKI_CONTROLLER_BUTTON_DPAD_UP)    push_menu_key(SDLK_UP);
+    if (pressed & CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN)  push_menu_key(SDLK_DOWN);
+    if (pressed & CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT)  push_menu_key(SDLK_LEFT);
+    if (pressed & CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT) push_menu_key(SDLK_RIGHT);
+    if (pressed & CHIAKI_CONTROLLER_BUTTON_CROSS)      push_menu_key(SDLK_RETURN);
+    if (pressed & CHIAKI_CONTROLLER_BUTTON_MOON)       push_menu_key(SDLK_ESCAPE);
+}
+
 // ── Evdev reader thread ────────────────────────────────────────────────────────
 static void *evdev_reader(void *arg)
 {
@@ -420,8 +466,7 @@ static void *evdev_reader(void *arg)
                 chord_flush_pending(&ctx->state, ch);
                 ChiakiControllerState snap = ctx->state;
                 pthread_mutex_unlock(&ctx->state_mutex);
-                if (ctx->session)
-                    chiaki_session_set_controller_state(ctx->session, &snap);
+                deliver_state(ctx, &snap);
             }
         }
 
@@ -457,8 +502,7 @@ static void *evdev_reader(void *arg)
                             pthread_mutex_lock(&ctx->state_mutex);
                             ChiakiControllerState snap = ctx->state;
                             pthread_mutex_unlock(&ctx->state_mutex);
-                            if (ctx->session)
-                                chiaki_session_set_controller_state(ctx->session, &snap);
+                            deliver_state(ctx, &snap);
                             dirty = false;
                         }
                         continue;
@@ -483,10 +527,8 @@ static void *evdev_reader(void *arg)
                         ctx->pads[i].chord.tap_pending = 0;
                         ChiakiControllerState released_snap = ctx->state;
                         pthread_mutex_unlock(&ctx->state_mutex);
-                        if (ctx->session) {
-                            chiaki_session_set_controller_state(ctx->session, &pressed_snap);
-                            chiaki_session_set_controller_state(ctx->session, &released_snap);
-                        }
+                        deliver_state(ctx, &pressed_snap);
+                        deliver_state(ctx, &released_snap);
                         dirty = false;
                     }
                 }
@@ -499,8 +541,7 @@ static void *evdev_reader(void *arg)
                 pthread_mutex_lock(&ctx->state_mutex);
                 ChiakiControllerState snap = ctx->state;
                 pthread_mutex_unlock(&ctx->state_mutex);
-                if (ctx->session)
-                    chiaki_session_set_controller_state(ctx->session, &snap);
+                deliver_state(ctx, &snap);
             }
 
             if (disconnected) {
@@ -512,6 +553,7 @@ static void *evdev_reader(void *arg)
                 chiaki_controller_state_set_idle(&ctx->state);
                 ChiakiControllerState idle = ctx->state;
                 pthread_mutex_unlock(&ctx->state_mutex);
+                ctx->prev_buttons = 0;
                 if (ctx->session)
                     chiaki_session_set_controller_state(ctx->session, &idle);
             }
@@ -770,6 +812,11 @@ InputContext *input_init(void)
 void input_set_session(InputContext *ctx, ChiakiSession *session)
 {
     if (ctx) ctx->session = session;
+}
+
+unsigned input_button_presses(InputContext *ctx)
+{
+    return ctx ? ctx->press_count : 0;
 }
 
 void input_fini(InputContext *ctx)

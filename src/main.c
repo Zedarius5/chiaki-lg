@@ -56,6 +56,7 @@ static volatile bool g_ps5_sleeping  = false;  // PS5 initiated Rest Mode
 static ChiakiSession  g_session;
 static SDL_Window    *g_window   = NULL;
 static SDL_Renderer  *g_renderer = NULL;
+static InputContext  *g_input_ctx = NULL;   // for "press any button" screens
 
 // Set to true once we receive the first video sample.
 // (Written from Chiaki's video callback thread; read from the SDL loop.)
@@ -1037,32 +1038,47 @@ static bool wait_cancellable(Uint32 ms, const char *text)
     return true;
 }
 
-// Show an explanation and wait for a remote button press (or 2 minutes).
+// Show an explanation until any remote or controller button is pressed
+// (or 2 minutes pass).
 static void show_message_until_key(const char *title, const char *detail)
 {
     app_log_always("[APP] Showing message: %s\n", title);
     SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
     Uint32 start = SDL_GetTicks();
+    unsigned presses = input_button_presses(g_input_ctx);
+    bool armed = false;
     SDL_Event ev;
     for (;;) {
         Uint32 now = SDL_GetTicks();
         if (now - start > 120000)
             break;
+
+        // Ignore input for the first half second so a button that was
+        // already held down doesn't dismiss the message instantly.
+        if (!armed && now - start >= 500) {
+            armed = true;
+            presses = input_button_presses(g_input_ctx);
+        }
+
         bool done = false;
         while (SDL_PollEvent(&ev)) {
-            // Ignore input for the first half second so a key that was
-            // already held down doesn't dismiss the message instantly.
-            if (now - start < 500)
-                continue;
-            if (ev.type == SDL_QUIT || ev.type == SDL_KEYDOWN)
+            if (armed && (ev.type == SDL_QUIT || ev.type == SDL_KEYDOWN))
                 done = true;
         }
+        if (armed && input_button_presses(g_input_ctx) != presses)
+            done = true;
         if (done)
             break;
+
         ui_render_message(g_renderer, title, detail);
         SDL_RenderPresent(g_renderer);
         SDL_Delay(16);
     }
+
+    // The button that closed the message may also have queued a menu key
+    // (e.g. Cross -> Enter); drop it so the main screen doesn't act on it.
+    SDL_Delay(50);
+    SDL_FlushEvents(SDL_KEYDOWN, SDL_KEYUP);
 }
 
 // Is the PS5's Remote Play port accepting connections?  Waits up to timeout_ms.
@@ -1108,6 +1124,66 @@ static bool ps5_port_open(const struct sockaddr_in *sa, int timeout_ms)
     }
     close(probe);
     return open;
+}
+
+// ── Stream settings from config ──────────────────────────────────────────────
+static int codec_for_cfg(const AppConfig *cfg)
+{
+    bool force_h264    = cfg->video_codec && strcmp(cfg->video_codec, "h264") == 0;
+    bool want_h265_hdr = cfg->video_codec && strcmp(cfg->video_codec, "h265_hdr") == 0;
+
+    if (!cfg->ps5) {
+        // PS4 sessions do not support HEVC/HDR in Chiaki; force H.264.
+        if (want_h265_hdr)
+            app_log_always("[APP] video_codec=h265_hdr requested but ps5=false - forcing H.264\n");
+        return CHIAKI_CODEC_H264;
+    }
+    if (force_h264)    return CHIAKI_CODEC_H264;
+    if (want_h265_hdr) return CHIAKI_CODEC_H265_HDR;
+    return CHIAKI_CODEC_H265;
+}
+
+// Fill in everything chiaki needs to connect.  Rebuilt whenever the user
+// comes back from the main screen, since they may have changed settings.
+static bool build_connect_info(const AppConfig *cfg, int codec, ChiakiConnectInfo *info)
+{
+    memset(info, 0, sizeof(*info));
+    info->host = cfg->host;
+    info->ps5  = cfg->ps5;
+
+    size_t decoded_len = sizeof(info->regist_key);
+    if (!cfg->registered_key_b64 ||
+        chiaki_base64_decode(cfg->registered_key_b64, strlen(cfg->registered_key_b64),
+                             info->regist_key, &decoded_len) != CHIAKI_ERR_SUCCESS)
+    {
+        app_log_always("[APP] Failed to decode registered_key\n");
+        return false;
+    }
+    decoded_len = sizeof(info->morning);
+    if (!cfg->rp_key_b64 ||
+        chiaki_base64_decode(cfg->rp_key_b64, strlen(cfg->rp_key_b64),
+                             info->morning, &decoded_len) != CHIAKI_ERR_SUCCESS)
+    {
+        app_log_always("[APP] Failed to decode rp_key\n");
+        return false;
+    }
+    uint8_t account_id_raw[8];
+    decoded_len = sizeof(account_id_raw);
+    if (!cfg->psn_account_id_b64 ||
+        chiaki_base64_decode(cfg->psn_account_id_b64, strlen(cfg->psn_account_id_b64),
+                             account_id_raw, &decoded_len) != CHIAKI_ERR_SUCCESS)
+    {
+        app_log_always("[APP] Failed to decode psn_account_id\n");
+        return false;
+    }
+    memcpy(&info->psn_account_id, account_id_raw, sizeof(info->psn_account_id));
+
+    info->video_profile.width   = cfg->video_width;
+    info->video_profile.height  = cfg->video_height;
+    info->video_profile.max_fps = cfg->video_fps;
+    info->video_profile.bitrate = cfg->video_bitrate;
+    info->video_profile.codec   = codec;
+    return true;
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -1354,27 +1430,8 @@ int main(int argc, char *argv[])
     app_log("[APP] SS4S player opened\n");
 
     // ── Video / Audio / Input init ────────────────────────────────────────────
-    // Determine codec once - used by both video_init (SS4S) and info.video_profile.codec (Chiaki).
-    bool force_h264    = cfg.video_codec && strcmp(cfg.video_codec, "h264") == 0;
-    bool want_h265_hdr = cfg.video_codec && strcmp(cfg.video_codec, "h265_hdr") == 0;
-
-    int requested_codec = CHIAKI_CODEC_H264;
-    if(cfg.ps5)
-    {
-        if(force_h264)
-            requested_codec = CHIAKI_CODEC_H264;
-        else if(want_h265_hdr)
-            requested_codec = CHIAKI_CODEC_H265_HDR;
-        else
-            requested_codec = CHIAKI_CODEC_H265;
-    }
-    else
-    {
-        // PS4 sessions do not support HEVC/HDR in Chiaki; force H.264.
-        requested_codec = CHIAKI_CODEC_H264;
-        if(want_h265_hdr)
-            app_log_always("[APP] video_codec=h265_hdr requested but ps5=false - forcing H.264\n");
-    }
+    // Codec is used by both video_init (SS4S) and info.video_profile.codec (Chiaki).
+    int requested_codec = codec_for_cfg(&cfg);
 
     app_log("[APP] Calling video_init...\n");
     VideoContext *video_ctx = video_init(ss4s_player, cfg.video_width, cfg.video_height, cfg.video_fps, requested_codec);
@@ -1400,47 +1457,12 @@ int main(int argc, char *argv[])
 
     InputContext *input_ctx = input_init();
 
-    // ── Build connect info (done once, reused across reconnects) ──────────────
+    g_input_ctx = input_ctx;
+
+    // ── Build connect info (reused across reconnects) ─────────────────────────
     ChiakiConnectInfo info;
-    memset(&info, 0, sizeof(info));
-    info.host = cfg.host;
-    info.ps5  = cfg.ps5;
-
-    size_t decoded_len;
-
-    decoded_len = sizeof(info.regist_key);
-    if (chiaki_base64_decode(cfg.registered_key_b64,
-                             strlen(cfg.registered_key_b64),
-                             info.regist_key, &decoded_len) != CHIAKI_ERR_SUCCESS)
-    {
-        app_log("[APP] Failed to decode registered_key\n");
+    if (!build_connect_info(&cfg, requested_codec, &info))
         goto cleanup_session_ctx;
-    }
-    decoded_len = sizeof(info.morning);
-    if (chiaki_base64_decode(cfg.rp_key_b64,
-                             strlen(cfg.rp_key_b64),
-                             info.morning, &decoded_len) != CHIAKI_ERR_SUCCESS)
-    {
-        app_log("[APP] Failed to decode rp_key\n");
-        goto cleanup_session_ctx;
-    }
-    uint8_t account_id_raw[8];
-    decoded_len = sizeof(account_id_raw);
-    if (chiaki_base64_decode(cfg.psn_account_id_b64,
-                             strlen(cfg.psn_account_id_b64),
-                             account_id_raw, &decoded_len) != CHIAKI_ERR_SUCCESS)
-    {
-        app_log("[APP] Failed to decode psn_account_id\n");
-        goto cleanup_session_ctx;
-    }
-    memcpy(&info.psn_account_id, account_id_raw, sizeof(info.psn_account_id));
-
-    info.video_profile.width   = cfg.video_width;
-    info.video_profile.height  = cfg.video_height;
-    info.video_profile.max_fps = cfg.video_fps;
-    info.video_profile.bitrate = cfg.video_bitrate;
-
-    info.video_profile.codec = requested_codec;
 
     // ── Session / reconnect loop ──────────────────────────────────────────────
     // We stay inside this loop until the user deliberately exits (Home button,
@@ -1542,7 +1564,7 @@ int main(int argc, char *argv[])
                 show_message_until_key("Connection failed",
                     "Couldn't start a session with the PS5.\n"
                     "Check that it is on and on the same network as the TV.");
-                break;
+                goto back_to_launcher;
             }
             if (!wait_cancellable(5000, "Retrying"))
                 break;
@@ -1571,7 +1593,7 @@ int main(int argc, char *argv[])
                 show_message_until_key("Connection failed",
                     "Couldn't start a session with the PS5.\n"
                     "Check that it is on and on the same network as the TV.");
-                break;
+                goto back_to_launcher;
             }
             if (!wait_cancellable(5000, "Retrying"))
                 break;
@@ -1757,7 +1779,7 @@ int main(int argc, char *argv[])
             const char *title, *detail;
             quit_reason_message(g_quit_reason, &title, &detail);
             show_message_until_key(title, detail);
-            break;
+            goto back_to_launcher;
         }
 
         app_log_always("[APP] Session ended (%s) - retrying in 4s (failed attempts: %d/%d)\n",
@@ -1765,6 +1787,40 @@ int main(int argc, char *argv[])
                        failed_attempts, MAX_FAILED_ATTEMPTS);
         if (!wait_cancellable(4000, "Reconnecting"))
             break;
+        continue;
+
+    back_to_launcher:
+        // After a connection error, show the main screen again (instead of
+        // closing the app) so the user can change settings or just retry.
+        app_log_always("[APP] Returning to the main screen\n");
+        SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+        SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);  // opaque for UI
+        SDL_RenderClear(g_renderer);
+        SDL_RenderPresent(g_renderer);
+        ui_result = ui_run_registration(g_renderer, &cfg, config_path, &chiaki_log);
+
+        SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 0);    // transparent for video
+        SDL_RenderClear(g_renderer);
+        SDL_RenderPresent(g_renderer);
+
+        if (ui_result != UI_RESULT_CONNECT || g_should_exit)
+            break;
+
+        // Settings may have changed on the main screen: reopen the video
+        // decoder for the new resolution/codec and rebuild connect info.
+        requested_codec = codec_for_cfg(&cfg);
+        video_fini(video_ctx);
+        video_ctx = video_init(ss4s_player, cfg.video_width, cfg.video_height,
+                               cfg.video_fps, requested_codec);
+        if (!video_ctx) {
+            app_log_always("[APP] video_init failed after returning to the main screen\n");
+            break;
+        }
+        SS4S_PlayerSetViewportSize(ss4s_player, cfg.video_width, cfg.video_height);
+        if (!build_connect_info(&cfg, requested_codec, &info))
+            break;
+        attempt = 0;          // wake the console again if needed
+        failed_attempts = 0;
     }
 
 cleanup_session_ctx:
