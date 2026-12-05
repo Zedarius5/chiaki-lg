@@ -19,6 +19,9 @@ typedef struct {
     char    *ps5_mac;
     int      wakeup_delay_ms;
     bool     sleep_on_exit;
+    // DualSense rumble and adaptive triggers (beta, off by default): the app
+    // writes to the controller, which on some TVs stops it responding.
+    bool     dualsense_effects;
     char    *ss4s_module;
     int      log_level;         // chiaki bitmask: DEBUG=1 VERBOSE=2 INFO=4 WARNING=8 ERROR=16
     // PSN cloud wakeup — needed when PS5 ignores local UDP wakeup (port 987).

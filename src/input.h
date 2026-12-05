@@ -33,6 +33,9 @@ bool input_take_menu_request(InputContext *ctx);
 // controller is a DualSense).
 bool input_dualsense_connected(InputContext *ctx);
 
+// Whether effects may be sent at all (the "DualSense Effects" setting).  Off
+// by default: then nothing is ever written to the controller.
+void input_ds_allow(InputContext *ctx, bool allow);
 // CHIAKI_EVENT_TRIGGER_EFFECTS.
 void input_ds_trigger_effects(InputContext *ctx,
                               uint8_t type_left,  const uint8_t left[10],

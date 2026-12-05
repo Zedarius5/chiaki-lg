@@ -146,12 +146,14 @@ typedef struct {
     bool     enhanced;      // full reports arriving: input is read here
     bool     written;       // at least one effects report was sent
     bool     disabled;      // full reports never came: no effects this run
+    bool     allowed;       // the "DualSense Effects" setting
     volatile bool notice;   // tell the player (read by input_ds_take_notice)
     bool     led_setup;     // lightbar released from its pairing animation
     bool     activated;     // feature reports read (see ds_activate())
     bool     vibration_v2;  // rumble format: v2 unless the firmware is old
     uint8_t  seq;
     struct timespec first_write, last_stats;
+    struct timespec enhanced_since, last_state_log;
 
     // Diagnostics
     unsigned evdev_events, hid_simple, hid_full, bad_reports;
@@ -701,14 +703,15 @@ static void *ds_writer(void *arg)
             close(ds->wfd);
             ds->wfd = -1;
         }
-        if (ds->disabled)
+        if (ds->disabled || !ds->allowed)
             ds_drop_pending(ds);
 
         // Before the first effects report, prepare the controller like the
         // Linux driver does.
         bool pending = ds->trig_dirty || ds->rumble_dirty || ds->led_dirty ||
                        ds->haptic_frames > 0;
-        if (ds->wfd >= 0 && !ds->activated && !ds->disabled && pending) {
+        bool may_write = ds->wfd >= 0 && ds->allowed && !ds->disabled;
+        if (may_write && !ds->activated && pending) {
             ds->activated = true;
             int wfd = ds->wfd;
             pthread_mutex_unlock(&ds->mutex);
@@ -718,7 +721,7 @@ static void *ds_writer(void *arg)
         }
 
         uint8_t report[DS_BT_REPORT_SIZE];
-        if (ds->wfd >= 0 && ds_take_report(ds, report)) {
+        if (may_write && ds_take_report(ds, report)) {
             int wfd = ds->wfd;
             pthread_mutex_unlock(&ds->mutex);
             ds_write_report(ds, wfd, report);
@@ -809,8 +812,20 @@ static void ds_read_input(InputContext *ctx)
         ds->hid_full++;
         if (!ds->enhanced) {
             ds->enhanced = true;
+            get_monotonic(&ds->enhanced_since);
+            ds->last_state_log.tv_sec = 0;
             app_log_always("[DS] Controller sends full reports now - reading input from %s\n",
                            ds->path);
+        }
+        // What the controller says, once a second for the first two minutes:
+        // shows whether input really changes when sticks and buttons move.
+        if (ms_elapsed(&ds->enhanced_since) < 120000 &&
+            ms_elapsed(&ds->last_state_log) >= 1000) {
+            get_monotonic(&ds->last_state_log);
+            app_log_always("[DS] Input: report#%u seq=%u lx=%d ly=%d rx=%d ry=%d l2=%u r2=%u buttons=%08x\n",
+                           ds->hid_full, (unsigned)buf[8], st.left_x, st.left_y,
+                           st.right_x, st.right_y, (unsigned)st.l2_state,
+                           (unsigned)st.r2_state, (unsigned)st.buttons);
         }
         deliver_state(ctx, &st);
     }
@@ -831,7 +846,8 @@ static void ds_watchdog(InputContext *ctx)
                            "report - rumble and triggers OFF for this run. If the "
                            "controller stopped responding, turn it off and on.\n", since);
         }
-        if (since < 30000 && ms_elapsed(&ds->last_stats) >= 3000) {
+        long every = since < 30000 ? 3000 : 15000;
+        if (ms_elapsed(&ds->last_stats) >= every) {
             get_monotonic(&ds->last_stats);
             app_log_always("[DS] Stats after %ld ms: evdev events=%u, raw simple=%u, "
                            "raw full=%u, bad=%u, writes=%u, write errors=%u, slowest write=%ld ms%s\n",
@@ -1375,7 +1391,7 @@ void input_fini(InputContext *ctx)
     input_ds_reset(ctx);
     pthread_mutex_lock(&ds->mutex);
     uint8_t report[DS_BT_REPORT_SIZE];
-    bool send = ds->wfd >= 0 && !ds->disabled && ds_take_report(ds, report);
+    bool send = ds->wfd >= 0 && !ds->disabled && ds->allowed && ds_take_report(ds, report);
     int wfd = ds->wfd;
     pthread_mutex_unlock(&ds->mutex);
     if (send)
@@ -1404,7 +1420,7 @@ bool input_dualsense_connected(InputContext *ctx)
 {
     // Not once effects have been switched off: the PS5 then treats the pad
     // as a DualShock 4 and sends nothing that would need them.
-    return ctx && ctx->ds.fd >= 0 && !ctx->ds.disabled;
+    return ctx && ctx->ds.fd >= 0 && !ctx->ds.disabled && ctx->ds.allowed;
 }
 
 void input_ds_trigger_effects(InputContext *ctx,
@@ -1513,6 +1529,17 @@ void input_ds_trigger_intensity(InputContext *ctx, ChiakiDualSenseEffectIntensit
     }
     pthread_mutex_unlock(&ds->mutex);
     app_log_always("[DS] PS5 trigger effect intensity: %d\n", (int)v);
+    ds_signal(ctx);
+}
+
+void input_ds_allow(InputContext *ctx, bool allow)
+{
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->ds.mutex);
+    ctx->ds.allowed = allow;
+    if (!allow)
+        ds_drop_pending(&ctx->ds);
+    pthread_mutex_unlock(&ctx->ds.mutex);
     ds_signal(ctx);
 }
 

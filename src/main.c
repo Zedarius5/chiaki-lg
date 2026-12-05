@@ -1599,9 +1599,11 @@ int main(int argc, char *argv[])
 
         // Tell the PS5 it's a DualSense (so it sends haptics and trigger
         // effects) only when we can drive one; other pads stay a DualShock 4.
-        info.enable_dualsense = input_dualsense_connected(input_ctx);
-        app_log_always("[APP] Controller type for the PS5: %s\n",
-                       info.enable_dualsense ? "DualSense" : "DualShock 4");
+        input_ds_allow(input_ctx, cfg.dualsense_effects);
+        info.enable_dualsense = cfg.dualsense_effects && input_dualsense_connected(input_ctx);
+        app_log_always("[APP] Controller type for the PS5: %s (DualSense effects setting: %s)\n",
+                       info.enable_dualsense ? "DualSense" : "DualShock 4",
+                       cfg.dualsense_effects ? "on" : "off");
         input_ds_reset(input_ctx);
         ChiakiErrorCode err = chiaki_session_init(&g_session, &info, &chiaki_log);
         if (err != CHIAKI_ERR_SUCCESS)

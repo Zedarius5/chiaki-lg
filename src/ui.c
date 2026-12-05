@@ -752,7 +752,7 @@ typedef enum {
     SET_PS5,              /* SESSION group — must match render order below */
     SET_WAKE_ON_START,
     SET_SLEEP_ON_EXIT,
-    SET_HW_DECODER,       /* DEVELOPER group */
+    SET_DS_EFFECTS,       /* DEVELOPER group */
     SET_LOG_LEVEL,
     SET_RETURN,
     SET_COUNT
@@ -969,8 +969,10 @@ static void ui_render_settings_screen(SDL_Renderer *r,
     set_color(r, COL_TEXT_FAINT);
     draw_text(r, rx, ry, "DEVELOPER", 2); ry += 20;
 
-    ui_draw_option_row(r, rx, ry, rw, ROW_H, "HW Decoder (unused)",
-                       (cfg && cfg->hw_decode) ? "On" : "Off", focus == SET_HW_DECODER);
+    /* Replaces the old "HW Decoder (unused)" row; hw_decode is still kept
+     * in config.json but no longer shown. */
+    ui_draw_option_row(r, rx, ry, rw, ROW_H, "DualSense Effects (beta)",
+                       (cfg && cfg->dualsense_effects) ? "On" : "Off", focus == SET_DS_EFFECTS);
     ry += ROW_H + ROW_GAP;
 
     ui_draw_option_row(r, rx, ry, rw, ROW_H, "Log Level",
@@ -1247,6 +1249,7 @@ static bool ui_write_settings_json(const char *config_path, const AppConfig *cfg
     SET_BOOL("hw_decode",     cfg->hw_decode);
     SET_BOOL("wakeup",        cfg->wakeup);
     SET_BOOL("sleep_on_exit", cfg->sleep_on_exit);
+    SET_BOOL("dualsense_effects", cfg->dualsense_effects);
     SET_STR ("video_codec",   (cfg->video_codec && cfg->video_codec[0]) ? cfg->video_codec : "h265");
     SET_STR ("log_level",     ui_log_level_to_string(cfg->log_level));
 
@@ -1348,7 +1351,7 @@ static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg,
                     else if (focus == SET_CODEC)        { codec_idx = (codec_idx + (fwd?1:-1) + 3) % 3; changed = true; }
                     else if (focus == SET_LOG_LEVEL)    { log_idx   = (log_idx   + (fwd?1:-1) + 6) % 6; changed = true; }
                     else if (focus == SET_PS5)          { cfg->ps5         = !cfg->ps5;         changed = true; }
-                    else if (focus == SET_HW_DECODER)   { cfg->hw_decode   = !cfg->hw_decode;   changed = true; }
+                    else if (focus == SET_DS_EFFECTS)   { cfg->dualsense_effects = !cfg->dualsense_effects; changed = true; }
                     else if (focus == SET_WAKE_ON_START){ cfg->wakeup      = !cfg->wakeup;      changed = true; }
                     else if (focus == SET_SLEEP_ON_EXIT){ cfg->sleep_on_exit = !cfg->sleep_on_exit; changed = true; }
                     else if (focus == SET_RETURN)       { wants_exit = true; continue; }
