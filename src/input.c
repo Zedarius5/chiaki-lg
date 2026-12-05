@@ -149,6 +149,8 @@ typedef struct {
     bool     disabled;      // full reports never came: no effects this run
     volatile bool notice;   // tell the player (read by input_ds_take_notice)
     bool     led_setup;     // lightbar released from its pairing animation
+    bool     activated;     // feature reports read (see ds_activate())
+    bool     vibration_v2;  // rumble format: v2 unless the firmware is old
     uint8_t  seq;
     struct timespec first_write, last_stats;
 
@@ -564,11 +566,13 @@ static bool ds_take_report(DsState *ds, uint8_t report[DS_BT_REPORT_SIZE])
     bool send = false;
 
     if (ds->rumble_dirty) {
-        // "Compatible vibration v2" with full-range motors: what newer
-        // firmware needs, and what SDL uses when it can't read the firmware
-        // version (as on Bluetooth).
+        // "Compatible vibration v2" on newer firmware, the original flag on
+        // older (as the Linux driver chooses; see ds_activate()).
         fx[DS_FX_FLAG0] |= 0x02;
-        fx[DS_FX_FLAG2] |= 0x04;
+        if (ds->vibration_v2)
+            fx[DS_FX_FLAG2] |= 0x04;
+        else
+            fx[DS_FX_FLAG0] |= 0x01;   // firmware older than update 2.21
         fx[DS_FX_MOTOR_LEFT]  = ds->rumble_left;
         fx[DS_FX_MOTOR_RIGHT] = ds->rumble_right;
         ds->rumble_dirty = false;
@@ -635,6 +639,58 @@ static void ds_write_report(DsState *ds, int wfd, const uint8_t *report)
     pthread_mutex_unlock(&ds->mutex);
 }
 
+static uint32_t le32_at(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// What the Linux DualSense driver does when a controller connects, before it
+// sends any effects: read the firmware info (feature report 0x20) and the
+// motion calibration (0x05).  On Bluetooth, reading these is what switches
+// the controller to full reports; until then it ignores effects reports.
+// Feature reads go over Bluetooth and can take a while, so this runs on the
+// writer thread, before its first report.
+static void ds_activate(DsState *ds, int fd)
+{
+    uint8_t buf[64];
+    struct timespec t0;
+
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0x20;
+    get_monotonic(&t0);
+    int r = ioctl(fd, HIDIOCGFEATURE(64), buf);
+    long took = ms_elapsed(&t0);
+    bool v2 = true;
+    if (r >= 48) {
+        uint32_t hw = le32_at(&buf[24]);
+        uint32_t fw = le32_at(&buf[28]);
+        uint16_t update = (uint16_t)(buf[44] | (buf[45] << 8));
+        v2 = update >= 0x0215;   // update version 2.21
+        app_log_always("[DS] Firmware info: hw=%08x fw=%08x update=%u.%02u (%d bytes, %ld ms) - rumble %s\n",
+                       hw, fw, update >> 8, update & 0xFF, r, took,
+                       v2 ? "v2" : "v1");
+    } else {
+        app_log_always("[DS] Firmware info read failed (%d: %s, %ld ms) - assuming new firmware\n",
+                       r, r < 0 ? strerror(errno) : "short", took);
+    }
+
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0x05;
+    get_monotonic(&t0);
+    r = ioctl(fd, HIDIOCGFEATURE(41), buf);
+    took = ms_elapsed(&t0);
+    if (r > 0)
+        app_log_always("[DS] Calibration read OK (%d bytes, %ld ms)\n", r, took);
+    else
+        app_log_always("[DS] Calibration read failed (%d: %s, %ld ms)\n",
+                       r, r < 0 ? strerror(errno) : "empty", took);
+
+    pthread_mutex_lock(&ds->mutex);
+    ds->vibration_v2 = v2;
+    pthread_mutex_unlock(&ds->mutex);
+}
+
 static void *ds_writer(void *arg)
 {
     InputContext *ctx = (InputContext *)arg;
@@ -648,6 +704,19 @@ static void *ds_writer(void *arg)
         }
         if (ds->disabled)
             ds_drop_pending(ds);
+
+        // Before the first effects report, prepare the controller like the
+        // Linux driver does.
+        bool pending = ds->trig_dirty || ds->rumble_dirty || ds->led_dirty ||
+                       ds->haptic_frames > 0;
+        if (ds->wfd >= 0 && !ds->activated && !ds->disabled && pending) {
+            ds->activated = true;
+            int wfd = ds->wfd;
+            pthread_mutex_unlock(&ds->mutex);
+            ds_activate(ds, wfd);
+            pthread_mutex_lock(&ds->mutex);
+            continue;
+        }
 
         uint8_t report[DS_BT_REPORT_SIZE];
         if (ds->wfd >= 0 && ds_take_report(ds, report)) {
@@ -869,7 +938,8 @@ static void ds_open_hidraw(InputContext *ctx)
         snprintf(ds->path, sizeof(ds->path), "%s", path);
         // `disabled` deliberately survives a reconnect: the same TV would
         // drop the full reports again.
-        ds->enhanced = ds->written = ds->led_setup = false;
+        ds->enhanced = ds->written = ds->led_setup = ds->activated = false;
+        ds->vibration_v2 = true;
         ds->seq = 0;
         ds->bad_reports = ds->write_errors = ds->writes = 0;
         ds->hid_simple = ds->hid_full = ds->evdev_events = 0;
