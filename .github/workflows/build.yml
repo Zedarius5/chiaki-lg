@@ -47,17 +47,30 @@ jobs:
           "$HOME/arm-webos-linux-gnueabi_sdk-buildroot/relocate-sdk.sh"
           echo "TOOLCHAIN_DIR=$HOME/arm-webos-linux-gnueabi_sdk-buildroot" >> "$GITHUB_ENV"
 
-      # Cross-compiled dependencies (OpenSSL, FFmpeg, cURL, ...) take most of
-      # the build time; reuse them while build-webos.sh is unchanged.
-      - name: Cache dependencies
-        uses: actions/cache@v4
+      # Retry flaky downloads (some library sites are slow or drop connections).
+      - name: Make downloads retry
+        run: printf 'tries=5\nretry_connrefused=on\nwaitretry=10\ntimeout=60\n' > ~/.wgetrc
+
+      # Cross-compiled dependencies (OpenSSL, cURL, ...) take most of the build
+      # time.  Restore whatever an earlier run finished, and save progress even
+      # when the build fails, so a retry picks up where it left off.
+      - name: Restore dependencies
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/webos-staging
-          key: webos-staging-${{ hashFiles('chiaki-lg/build-webos.sh') }}
+          key: webos-staging-${{ hashFiles('chiaki-lg/build-webos.sh') }}-${{ github.run_id }}
+          restore-keys: webos-staging-${{ hashFiles('chiaki-lg/build-webos.sh') }}-
 
       - name: Build
         working-directory: chiaki-lg
         run: ./build-webos.sh ../chiaki-ng
+
+      - name: Save dependencies
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/webos-staging
+          key: webos-staging-${{ hashFiles('chiaki-lg/build-webos.sh') }}-${{ github.run_id }}
 
       - name: Checksum
         working-directory: chiaki-lg/build-webos

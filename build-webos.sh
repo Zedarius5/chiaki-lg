@@ -178,9 +178,20 @@ build_miniupnpc() {
     [[ -f "$OUR_STAGING/lib/libminiupnpc.a" ]] && { echo "-- miniupnpc: skip"; return; }
     echo "-- Building miniupnpc $ver"
     if [[ ! -d "$src" ]]; then
-        wget -qO "/tmp/miniupnpc-$ver.tar.gz" \
-            "https://miniupnp.tuxfamily.org/files/miniupnpc-$ver.tar.gz"
-        tar xf "/tmp/miniupnpc-$ver.tar.gz" -C /tmp
+        if wget --tries=3 --timeout=30 -qO "/tmp/miniupnpc-$ver.tar.gz" \
+            "https://miniupnp.tuxfamily.org/files/miniupnpc-$ver.tar.gz"; then
+            tar xf "/tmp/miniupnpc-$ver.tar.gz" -C /tmp
+        else
+            # The project's own site is often unreachable; GitHub hosts the
+            # same release tag (library lives in the miniupnpc/ subfolder).
+            echo "-- miniupnp.tuxfamily.org unreachable — using GitHub mirror"
+            local gh="/tmp/miniupnp-gh"
+            rm -rf "$gh" && mkdir -p "$gh"
+            wget --tries=3 --timeout=30 -qO "/tmp/miniupnp-gh.tar.gz" \
+                "https://github.com/miniupnp/miniupnp/archive/refs/tags/miniupnpc_${ver//./_}.tar.gz"
+            tar xf "/tmp/miniupnp-gh.tar.gz" -C "$gh" --strip-components=1
+            mv "$gh/miniupnpc" "$src"
+        fi
     fi
     local bdir="$src/build"; mkdir -p "$bdir"
     cmake -B "$bdir" -S "$src" \
