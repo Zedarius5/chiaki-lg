@@ -130,19 +130,36 @@ typedef struct {
 #define HAPTIC_INTERVAL_MS       30
 #define HAPTIC_FRAMES_PER_RUMBLE 3
 
+// Give up on effects if the controller's full input reports don't arrive
+// this long after the first effects report (see ds_watchdog()).
+#define DS_ENHANCED_TIMEOUT_MS 2000
+
 // DualSense raw HID channel: effects out, full input reports in.
 typedef struct {
-    int      fd;            // /dev/hidrawN of a DualSense, or -1
+    pthread_mutex_t mutex;
+    pthread_cond_t  cond;          // wakes the writer thread
+    pthread_t       writer;
+    bool            writer_running;
+
+    int      fd;            // /dev/hidrawN of a DualSense (reader), or -1
+    int      wfd;           // dup of fd, owned by the writer thread
     char     path[32];
-    bool     enhanced;      // controller sends full reports: read input here
+    bool     enhanced;      // full reports arriving: input is read here
     bool     written;       // at least one effects report was sent
+    bool     disabled;      // full reports never came: no effects this run
+    volatile bool notice;   // tell the player (read by input_ds_take_notice)
     bool     led_setup;     // lightbar released from its pairing animation
     uint8_t  seq;
-    unsigned bad_reports;
-    unsigned write_errors;
+    struct timespec first_write, last_stats;
 
-    // Requests from chiaki's threads; the reader thread sends them.
-    pthread_mutex_t mutex;
+    // Diagnostics
+    unsigned evdev_events, hid_simple, hid_full, bad_reports;
+    unsigned writes, write_errors;
+    long     slowest_write_ms;
+    unsigned kinds[8];      // (report id << 16 | size) already logged
+    int      num_kinds;
+
+    // Requests from chiaki's threads, sent by the writer thread.
     bool     trig_dirty;
     uint8_t  trig_left[11], trig_right[11];   // type + 10 parameter bytes
     bool     rumble_dirty;
@@ -188,7 +205,6 @@ struct InputContext {
     volatile bool menu_request;
 
     DsState       ds;
-    int           wake_pipe[2];   // wakes the reader thread to send effects
 };
 
 // Controller shortcut to leave the stream: unlikely in normal play.
@@ -489,14 +505,21 @@ static void deliver_state(InputContext *ctx, ChiakiControllerState *snap)
 }
 
 // ── DualSense over raw HID ─────────────────────────────────────────────────────
+//
+// Two threads touch the controller's hidraw node:
+//   - the reader thread reads input reports from `fd` (never writes), and
+//   - a writer thread sends effects reports through `wfd`, a dup of it.
+// Writes go to Bluetooth and can be slow; keeping them off the reader thread
+// means a slow or stuck write can never freeze controller input.
+//
+// Safety net: the first effects report switches the controller to full
+// (0x31) input reports.  If none reach us within DS_ENHANCED_TIMEOUT_MS, the
+// TV isn't passing them through, so effects are switched off for the rest of
+// this run (the controller works again after turning it off and on).
 
-static void ds_wake(InputContext *ctx)
+static void ds_signal(InputContext *ctx)
 {
-    if (ctx->wake_pipe[1] >= 0) {
-        uint8_t b = 1;
-        ssize_t r = write(ctx->wake_pipe[1], &b, 1);
-        (void)r;   // pipe full means a wake-up is already pending
-    }
+    pthread_cond_signal(&ctx->ds.cond);
 }
 
 static uint8_t ds_intensity_byte(const DsState *ds)
@@ -506,23 +529,22 @@ static uint8_t ds_intensity_byte(const DsState *ds)
     return trig | rum;
 }
 
-// Send whatever effects are pending as one output report.  Reader thread only
-// (or after it has stopped).
-static void ds_flush(InputContext *ctx)
+static void ds_drop_pending(DsState *ds)
 {
-    DsState *ds = &ctx->ds;
-    if (ds->fd < 0)
-        return;
+    ds->trig_dirty = ds->rumble_dirty = ds->led_dirty = false;
+    ds->haptic_sum = 0;
+    ds->haptic_frames = 0;
+    ds->haptic_on = false;
+}
 
-    uint8_t fx[DS_COMMON_SIZE];
-    memset(fx, 0, sizeof(fx));
-    bool send = false;
-
-    pthread_mutex_lock(&ds->mutex);
-
+// Turn pending requests into one output report.  Called with ds->mutex held.
+// Returns false if there is nothing to send.
+static bool ds_take_report(DsState *ds, uint8_t report[DS_BT_REPORT_SIZE])
+{
     // Haptics audio → rumble, at most every HAPTIC_INTERVAL_MS.  Silence
     // after rumbling sends one "motors off" and then nothing more.
-    if (ms_elapsed(&ds->haptic_tick) >= HAPTIC_INTERVAL_MS) {
+    if ((ds->haptic_frames > 0 || ds->haptic_on) &&
+        ms_elapsed(&ds->haptic_tick) >= HAPTIC_INTERVAL_MS) {
         get_monotonic(&ds->haptic_tick);
         unsigned div = ds->haptic_frames > HAPTIC_FRAMES_PER_RUMBLE
                      ? ds->haptic_frames : HAPTIC_FRAMES_PER_RUMBLE;
@@ -537,9 +559,14 @@ static void ds_flush(InputContext *ctx)
         ds->haptic_frames = 0;
     }
 
+    uint8_t fx[DS_COMMON_SIZE];
+    memset(fx, 0, sizeof(fx));
+    bool send = false;
+
     if (ds->rumble_dirty) {
-        // Newer firmware (and what SDL uses when the version is unknown, as
-        // on Bluetooth): "compatible vibration v2" with full-range motors.
+        // "Compatible vibration v2" with full-range motors: what newer
+        // firmware needs, and what SDL uses when it can't read the firmware
+        // version (as on Bluetooth).
         fx[DS_FX_FLAG0] |= 0x02;
         fx[DS_FX_FLAG2] |= 0x04;
         fx[DS_FX_MOTOR_LEFT]  = ds->rumble_left;
@@ -557,7 +584,7 @@ static void ds_flush(InputContext *ctx)
     if (ds->led_dirty) {
         if (!ds->led_setup) {
             // Release the lightbar from the Bluetooth pairing animation so
-            // the colour takes (same as the Linux driver does at start-up).
+            // the colour takes (the Linux driver does this at start-up).
             fx[DS_FX_FLAG2] |= 0x02;
             fx[41] = 0x02;
             ds->led_setup = true;
@@ -569,30 +596,84 @@ static void ds_flush(InputContext *ctx)
         ds->led_dirty = false;
         send = true;
     }
-    if (send) {
-        fx[DS_FX_FLAG1] |= 0x40;
-        fx[DS_FX_INTENSITY] = ds_intensity_byte(ds);
-    }
-
-    pthread_mutex_unlock(&ds->mutex);
-
     if (!send)
-        return;
+        return false;
 
-    uint8_t report[DS_BT_REPORT_SIZE];
+    fx[DS_FX_FLAG1] |= 0x40;
+    fx[DS_FX_INTENSITY] = ds_intensity_byte(ds);
     ds_build_bt_output(report, ds->seq++, fx);
-    ssize_t n = write(ds->fd, report, sizeof(report));
-    if (n != (ssize_t)sizeof(report)) {
+    return true;
+}
+
+static void ds_write_report(DsState *ds, int wfd, const uint8_t *report)
+{
+    struct timespec t0;
+    get_monotonic(&t0);
+    ssize_t n = write(wfd, report, DS_BT_REPORT_SIZE);
+    int err = errno;
+    long took = ms_elapsed(&t0);
+
+    pthread_mutex_lock(&ds->mutex);
+    if (took > ds->slowest_write_ms)
+        ds->slowest_write_ms = took;
+    if (took >= 50)
+        app_log_always("[DS] Effects write took %ld ms\n", took);
+    if (n != DS_BT_REPORT_SIZE) {
         if (ds->write_errors++ < 5)
             app_log_always("[DS] Effects write to %s failed: %s\n", ds->path,
-                           n < 0 ? strerror(errno) : "short write");
-        return;
+                           n < 0 ? strerror(err) : "short write");
+    } else {
+        ds->writes++;
+        if (!ds->written) {
+            ds->written = true;
+            get_monotonic(&ds->first_write);
+            ds->last_stats = ds->first_write;
+            app_log_always("[DS] First effects report sent to %s (%ld ms) - "
+                           "waiting for full input reports\n", ds->path, took);
+        }
     }
-    if (!ds->written) {
-        ds->written = true;
-        app_log_always("[DS] First effects report sent to %s (rumble/triggers active)\n",
-                       ds->path);
+    pthread_mutex_unlock(&ds->mutex);
+}
+
+static void *ds_writer(void *arg)
+{
+    InputContext *ctx = (InputContext *)arg;
+    DsState *ds = &ctx->ds;
+
+    pthread_mutex_lock(&ds->mutex);
+    while (ds->writer_running) {
+        if (ds->fd < 0 && ds->wfd >= 0) {   // reader closed the device
+            close(ds->wfd);
+            ds->wfd = -1;
+        }
+        if (ds->disabled)
+            ds_drop_pending(ds);
+
+        uint8_t report[DS_BT_REPORT_SIZE];
+        if (ds->wfd >= 0 && ds_take_report(ds, report)) {
+            int wfd = ds->wfd;
+            pthread_mutex_unlock(&ds->mutex);
+            ds_write_report(ds, wfd, report);
+            pthread_mutex_lock(&ds->mutex);
+            continue;
+        }
+
+        if (ds->haptic_frames > 0 || ds->haptic_on) {
+            // Haptics running: come back for the next rumble tick.
+            struct timespec until;
+            clock_gettime(CLOCK_MONOTONIC, &until);
+            until.tv_nsec += HAPTIC_INTERVAL_MS * 1000000L;
+            if (until.tv_nsec >= 1000000000L) {
+                until.tv_sec++;
+                until.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&ds->cond, &ds->mutex, &until);
+        } else {
+            pthread_cond_wait(&ds->cond, &ds->mutex);
+        }
     }
+    pthread_mutex_unlock(&ds->mutex);
+    return NULL;
 }
 
 static void ds_close(InputContext *ctx, const char *why)
@@ -600,12 +681,30 @@ static void ds_close(InputContext *ctx, const char *why)
     DsState *ds = &ctx->ds;
     if (ds->fd < 0) return;
     app_log_always("[DS] Closing %s (%s)\n", ds->path, why);
+    pthread_mutex_lock(&ds->mutex);
     close(ds->fd);
-    ds->fd = -1;
+    ds->fd = -1;          // the writer closes its copy
     ds->enhanced = false;
+    ds_drop_pending(ds);
+    pthread_mutex_unlock(&ds->mutex);
+    ds_signal(ctx);
 }
 
-// Read every queued raw report.  Simple-mode reports (0x01) are ignored —
+// Log each kind of raw report once (id and size), for diagnosis.
+static void ds_note_report_kind(DsState *ds, const uint8_t *buf, ssize_t n)
+{
+    unsigned kind = ((unsigned)buf[0] << 16) | (unsigned)(n & 0xFFFF);
+    for (int i = 0; i < ds->num_kinds; i++)
+        if (ds->kinds[i] == kind) return;
+    if (ds->num_kinds >= (int)(sizeof(ds->kinds) / sizeof(ds->kinds[0]))) return;
+    ds->kinds[ds->num_kinds++] = kind;
+    char hex[3 * 12 + 1] = {0};
+    for (int i = 0; i < 12 && i < n; i++)
+        snprintf(hex + 3 * i, 4, "%02x ", buf[i]);
+    app_log_always("[DS] Raw report id 0x%02x, %zd bytes: %s...\n", buf[0], n, hex);
+}
+
+// Read every queued raw report.  Simple-mode reports (0x01) are only counted —
 // evdev already covers them.  Full reports (0x31) mean the controller is in
 // enhanced mode and evdev has gone quiet, so input comes from here.
 static void ds_read_input(InputContext *ctx)
@@ -621,8 +720,11 @@ static void ds_read_input(InputContext *ctx)
         }
         if (n == 0)
             return;
-        if (buf[0] != DS_BT_REPORT_ID)
+        ds_note_report_kind(ds, buf, n);
+        if (buf[0] != DS_BT_REPORT_ID) {
+            ds->hid_simple++;
             continue;
+        }
 
         pthread_mutex_lock(&ctx->state_mutex);
         ChiakiControllerState st = ctx->state;
@@ -636,6 +738,7 @@ static void ds_read_input(InputContext *ctx)
                 app_log_always("[DS] Ignored a bad input report (%zd bytes)\n", n);
             continue;
         }
+        ds->hid_full++;
         if (!ds->enhanced) {
             ds->enhanced = true;
             app_log_always("[DS] Controller sends full reports now - reading input from %s\n",
@@ -643,6 +746,69 @@ static void ds_read_input(InputContext *ctx)
         }
         deliver_state(ctx, &st);
     }
+}
+
+// Reader thread, every loop: the safety cut-off and periodic statistics.
+static void ds_watchdog(InputContext *ctx)
+{
+    DsState *ds = &ctx->ds;
+    pthread_mutex_lock(&ds->mutex);
+    if (ds->fd >= 0 && ds->written) {
+        long since = ms_elapsed(&ds->first_write);
+        if (!ds->enhanced && !ds->disabled && since >= DS_ENHANCED_TIMEOUT_MS) {
+            ds->disabled = true;
+            ds->notice = true;
+            ds_drop_pending(ds);
+            app_log_always("[DS] No full input reports %ld ms after the first effects "
+                           "report - rumble and triggers OFF for this run. If the "
+                           "controller stopped responding, turn it off and on.\n", since);
+        }
+        if (since < 30000 && ms_elapsed(&ds->last_stats) >= 3000) {
+            get_monotonic(&ds->last_stats);
+            app_log_always("[DS] Stats after %ld ms: evdev events=%u, raw simple=%u, "
+                           "raw full=%u, bad=%u, writes=%u, write errors=%u, slowest write=%ld ms%s\n",
+                           since, ds->evdev_events, ds->hid_simple, ds->hid_full,
+                           ds->bad_reports, ds->writes, ds->write_errors,
+                           ds->slowest_write_ms, ds->disabled ? ", effects OFF" : "");
+        }
+    }
+    pthread_mutex_unlock(&ds->mutex);
+}
+
+// Log the report descriptor's size and whether it declares report 0x31 —
+// without that the kernel drops the full input reports before hidraw.
+static void ds_log_descriptor(int fd, const char *path)
+{
+    int size = 0;
+    if (ioctl(fd, HIDIOCGRDESCSIZE, &size) < 0 || size <= 0) {
+        app_log_always("[DS] %s: cannot read the HID descriptor size (%s)\n",
+                       path, strerror(errno));
+        return;
+    }
+    struct hidraw_report_descriptor *rd = calloc(1, sizeof(*rd));
+    if (!rd) return;
+    rd->size = (uint32_t)size;
+    if (ioctl(fd, HIDIOCGRDESC, rd) < 0) {
+        app_log_always("[DS] %s: cannot read the HID descriptor (%s)\n", path, strerror(errno));
+        free(rd);
+        return;
+    }
+    int ids = 0;
+    bool has_31 = false;
+    char list[160] = {0};
+    size_t used = 0;
+    for (int i = 0; i + 1 < size; i++) {
+        if (rd->value[i] != 0x85) continue;      // Report ID item
+        uint8_t id = rd->value[i + 1];
+        if (id == DS_BT_REPORT_ID) has_31 = true;
+        ids++;
+        if (used + 6 < sizeof(list))
+            used += (size_t)snprintf(list + used, sizeof(list) - used, "%02x ", id);
+        i++;
+    }
+    app_log_always("[DS] %s: HID descriptor %d bytes, %d report ids (%s), report 0x31 %s\n",
+                   path, size, ids, list, has_31 ? "declared" : "NOT declared");
+    free(rd);
 }
 
 // Find a DualSense among the raw HID nodes, if none is open yet.  Every node
@@ -684,20 +850,35 @@ static void ds_open_hidraw(InputContext *ctx)
             close(fd);
             continue;
         }
+        ds_log_descriptor(fd, path);
+
+        int wfd = dup(fd);
+        if (wfd < 0) {
+            app_log_always("[DS] dup(%s) failed: %s\n", path, strerror(errno));
+            close(fd);
+            continue;
+        }
+        fcntl(wfd, F_SETFD, FD_CLOEXEC);
 
         DsState *ds = &ctx->ds;
         pthread_mutex_lock(&ds->mutex);
-        ds->fd = fd;
+        if (ds->wfd >= 0)          // stale copy the writer hasn't closed yet
+            close(ds->wfd);
+        ds->fd  = fd;
+        ds->wfd = wfd;
         snprintf(ds->path, sizeof(ds->path), "%s", path);
+        // `disabled` deliberately survives a reconnect: the same TV would
+        // drop the full reports again.
         ds->enhanced = ds->written = ds->led_setup = false;
         ds->seq = 0;
-        ds->bad_reports = ds->write_errors = 0;
-        ds->trig_dirty = ds->rumble_dirty = ds->led_dirty = false;
-        ds->haptic_sum = 0;
-        ds->haptic_frames = 0;
-        ds->haptic_on = false;
+        ds->bad_reports = ds->write_errors = ds->writes = 0;
+        ds->hid_simple = ds->hid_full = ds->evdev_events = 0;
+        ds->slowest_write_ms = 0;
+        ds->num_kinds = 0;
+        ds_drop_pending(ds);
         pthread_mutex_unlock(&ds->mutex);
-        app_log_always("[DS] Using %s for rumble and adaptive triggers\n", path);
+        app_log_always("[DS] Using %s for rumble and adaptive triggers%s\n", path,
+                       ds->disabled ? " (but effects are off for this run)" : "");
         break;
     }
     closedir(dir);
@@ -734,10 +915,6 @@ static void *evdev_reader(void *arg)
             FD_SET(ctx->ds.fd, &rfds);
             if (ctx->ds.fd > maxfd) maxfd = ctx->ds.fd;
         }
-        if (ctx->wake_pipe[0] >= 0) {
-            FD_SET(ctx->wake_pipe[0], &rfds);
-            if (ctx->wake_pipe[0] > maxfd) maxfd = ctx->wake_pipe[0];
-        }
 
         if (maxfd < 0) { usleep(50000); continue; }   // no inotify and no pads
 
@@ -756,16 +933,9 @@ static void *evdev_reader(void *arg)
             }
         }
 
-        // Pending rumble / trigger effects, and the haptics rumble tick.
-        ds_flush(ctx);
+        ds_watchdog(ctx);
 
         if (sel <= 0) continue;
-
-        if (ctx->wake_pipe[0] >= 0 && FD_ISSET(ctx->wake_pipe[0], &rfds)) {
-            uint8_t drain[64];
-            while (read(ctx->wake_pipe[0], drain, sizeof(drain)) > 0)
-                ;
-        }
 
         if (ctx->ds.fd >= 0 && FD_ISSET(ctx->ds.fd, &rfds))
             ds_read_input(ctx);
@@ -806,8 +976,11 @@ static void *evdev_reader(void *arg)
                 int count = (int)(n / (ssize_t)sizeof(struct input_event));
                 // A DualSense in enhanced mode is read through hidraw; drop
                 // anything its evdev node still produces.
-                if (ctx->ds.enhanced && ctx->pads[i].vendor == SONY_VENDOR_ID)
-                    count = 0;
+                if (ctx->pads[i].vendor == SONY_VENDOR_ID) {
+                    ctx->ds.evdev_events += (unsigned)count;
+                    if (ctx->ds.enhanced)
+                        count = 0;
+                }
                 for (int e = 0; e < count; e++) {
                     struct input_event *ev = &evs[e];
 
@@ -1058,16 +1231,19 @@ InputContext *input_init(void)
     for (int i = 0; i < MAX_GAMEPADS; i++)
         ctx->pads[i].fd = -1;
 
-    ctx->ds.fd = -1;
+    ctx->ds.fd = ctx->ds.wfd = -1;
     pthread_mutex_init(&ctx->ds.mutex, NULL);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);   // matches ds_writer's deadlines
+    pthread_cond_init(&ctx->ds.cond, &ca);
+    pthread_condattr_destroy(&ca);
     get_monotonic(&ctx->ds.haptic_tick);
-    if (pipe(ctx->wake_pipe) == 0) {
-        for (int i = 0; i < 2; i++) {
-            fcntl(ctx->wake_pipe[i], F_SETFL, O_NONBLOCK);
-            fcntl(ctx->wake_pipe[i], F_SETFD, FD_CLOEXEC);
-        }
-    } else {
-        ctx->wake_pipe[0] = ctx->wake_pipe[1] = -1;
+    ctx->ds.writer_running = true;
+    if (pthread_create(&ctx->ds.writer, NULL, ds_writer, ctx) != 0) {
+        ctx->ds.writer_running = false;
+        app_log_always("[DS] Could not start the effects thread - effects off\n");
+        ctx->ds.disabled = true;
     }
 
     ctx->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -1117,15 +1293,28 @@ void input_fini(InputContext *ctx)
     ctx->running = false;
     pthread_join(ctx->reader_thread, NULL);
 
-    // Leave the triggers loose and the motors off for whatever uses the
-    // controller next.
+    // Stop the effects thread, then leave the triggers loose and the motors
+    // off for whatever uses the controller next.
+    DsState *ds = &ctx->ds;
+    if (ds->writer_running) {
+        pthread_mutex_lock(&ds->mutex);
+        ds->writer_running = false;
+        pthread_mutex_unlock(&ds->mutex);
+        pthread_cond_signal(&ds->cond);
+        pthread_join(ds->writer, NULL);
+    }
     input_ds_reset(ctx);
-    ctx->ds.haptic_tick.tv_sec = 0;   // skip the haptics tick wait
-    ds_flush(ctx);
+    pthread_mutex_lock(&ds->mutex);
+    uint8_t report[DS_BT_REPORT_SIZE];
+    bool send = ds->wfd >= 0 && !ds->disabled && ds_take_report(ds, report);
+    int wfd = ds->wfd;
+    pthread_mutex_unlock(&ds->mutex);
+    if (send)
+        ds_write_report(ds, wfd, report);
     ds_close(ctx, "app exit");
-    for (int i = 0; i < 2; i++)
-        if (ctx->wake_pipe[i] >= 0) close(ctx->wake_pipe[i]);
-    pthread_mutex_destroy(&ctx->ds.mutex);
+    if (ds->wfd >= 0) close(ds->wfd);
+    pthread_cond_destroy(&ds->cond);
+    pthread_mutex_destroy(&ds->mutex);
     for (int i = 0; i < ctx->num_pads; i++) {
         if (ctx->pads[i].fd >= 0) {
             ioctl(ctx->pads[i].fd, EVIOCGRAB, 0);
@@ -1144,7 +1333,9 @@ void input_fini(InputContext *ctx)
 
 bool input_dualsense_connected(InputContext *ctx)
 {
-    return ctx && ctx->ds.fd >= 0;
+    // Not once effects have been switched off: the PS5 then treats the pad
+    // as a DualShock 4 and sends nothing that would need them.
+    return ctx && ctx->ds.fd >= 0 && !ctx->ds.disabled;
 }
 
 void input_ds_trigger_effects(InputContext *ctx,
@@ -1162,7 +1353,7 @@ void input_ds_trigger_effects(InputContext *ctx,
         ds->trig_dirty = true;
     }
     pthread_mutex_unlock(&ds->mutex);
-    ds_wake(ctx);
+    ds_signal(ctx);
 }
 
 void input_ds_rumble(InputContext *ctx, uint8_t left, uint8_t right)
@@ -1176,7 +1367,7 @@ void input_ds_rumble(InputContext *ctx, uint8_t left, uint8_t right)
         ds->rumble_dirty = true;
     }
     pthread_mutex_unlock(&ds->mutex);
-    ds_wake(ctx);
+    ds_signal(ctx);
 }
 
 void input_ds_haptics_frame(InputContext *ctx, const uint8_t *buf, size_t size)
@@ -1185,12 +1376,17 @@ void input_ds_haptics_frame(InputContext *ctx, const uint8_t *buf, size_t size)
     uint16_t strength = ds_haptics_strength(buf, size);
     DsState *ds = &ctx->ds;
     pthread_mutex_lock(&ds->mutex);
-    if (ds->rumble_intensity >= 0) {
+    bool start = false;
+    if (ds->rumble_intensity >= 0 && !ds->disabled) {
+        start = ds->haptic_frames == 0 && !ds->haptic_on;
         ds->haptic_sum += strength;
         ds->haptic_frames++;
     }
     pthread_mutex_unlock(&ds->mutex);
-    // No wake-up: the reader thread sends haptics rumble on its 30 ms tick.
+    // The writer sends haptics rumble on its own 30 ms tick; it only needs a
+    // nudge when haptics start (it sleeps without a timeout otherwise).
+    if (start)
+        ds_signal(ctx);
 }
 
 void input_ds_led(InputContext *ctx, const uint8_t rgb[3])
@@ -1201,7 +1397,7 @@ void input_ds_led(InputContext *ctx, const uint8_t rgb[3])
     memcpy(ds->led, rgb, 3);
     ds->led_dirty = true;
     pthread_mutex_unlock(&ds->mutex);
-    ds_wake(ctx);
+    ds_signal(ctx);
 }
 
 void input_ds_haptic_intensity(InputContext *ctx, ChiakiDualSenseEffectIntensity v)
@@ -1225,7 +1421,7 @@ void input_ds_haptic_intensity(InputContext *ctx, ChiakiDualSenseEffectIntensity
     }
     pthread_mutex_unlock(&ds->mutex);
     app_log_always("[DS] PS5 vibration intensity: %d\n", (int)v);
-    ds_wake(ctx);
+    ds_signal(ctx);
 }
 
 void input_ds_trigger_intensity(InputContext *ctx, ChiakiDualSenseEffectIntensity v)
@@ -1248,7 +1444,15 @@ void input_ds_trigger_intensity(InputContext *ctx, ChiakiDualSenseEffectIntensit
     }
     pthread_mutex_unlock(&ds->mutex);
     app_log_always("[DS] PS5 trigger effect intensity: %d\n", (int)v);
-    ds_wake(ctx);
+    ds_signal(ctx);
+}
+
+bool input_ds_take_notice(InputContext *ctx)
+{
+    if (!ctx || !ctx->ds.notice)
+        return false;
+    ctx->ds.notice = false;
+    return true;
 }
 
 void input_ds_reset(InputContext *ctx)
@@ -1273,7 +1477,7 @@ void input_ds_reset(InputContext *ctx)
     ds->trigger_intensity = 0x00;
     ds->rumble_intensity = 0x00;
     pthread_mutex_unlock(&ds->mutex);
-    ds_wake(ctx);
+    ds_signal(ctx);
 }
 
 // ── TV remote handler (SDL keyboard events only) ───────────────────────────────

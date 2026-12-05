@@ -46,6 +46,10 @@ void input_ds_led(InputContext *ctx, const uint8_t rgb[3]);
 // CHIAKI_EVENT_HAPTIC_INTENSITY / CHIAKI_EVENT_TRIGGER_INTENSITY.
 void input_ds_haptic_intensity(InputContext *ctx, ChiakiDualSenseEffectIntensity v);
 void input_ds_trigger_intensity(InputContext *ctx, ChiakiDualSenseEffectIntensity v);
+// True (once) when effects were just switched off because the TV doesn't pass
+// the controller's full input reports through.  The controller then needs
+// turning off and on again; the app should say so.
+bool input_ds_take_notice(InputContext *ctx);
 // End of a stream: loosen the triggers, stop the motors, reset intensities.
 void input_ds_reset(InputContext *ctx);
 

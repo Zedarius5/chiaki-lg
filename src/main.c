@@ -1296,6 +1296,11 @@ int main(int argc, char *argv[])
     // We use direct evdev + EVIOCGRAB for the gamepad (in input.c), so we
     // do NOT need SDL_INIT_GAMECONTROLLER.  The grab at the kernel level
     // prevents webOS from seeing B→Back / A→OK / Guide→Home at all.
+    //
+    // The TV keeps the remote's Back key for itself (and closes the app with
+    // it) unless the app claims it before SDL starts.  Claimed, it arrives as
+    // a key press: main menu on Back, as the rest of the app expects.
+    SDL_SetHint("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) < 0)
     {
         app_log("[APP] SDL_Init failed: %s\n", SDL_GetError());
@@ -1668,6 +1673,7 @@ int main(int argc, char *argv[])
         // Track when the first video frame arrives so we can show a
         // brief startup hint ("Press UP for stats overlay").
         uint32_t stream_start_ms = 0;
+        uint32_t ds_notice_until = 0;   // "turn the controller off and on"
 
         while (!g_session_ended && !g_should_exit)
         {
@@ -1680,13 +1686,16 @@ int main(int argc, char *argv[])
                 break;
             }
 
+            if (input_ds_take_notice(input_ctx))
+                ds_notice_until = SDL_GetTicks() + 12000;
+
             while (SDL_PollEvent(&ev))
             {
                 if (ev.type == SDL_QUIT)
                 {
                     // SDL_QUIT arrives when the user presses Home on webOS.
                     // Treat it as a deliberate exit — no reconnect.
-                    app_log("[APP] SDL_QUIT received (Home button?) — exiting\n");
+                    app_log_always("[APP] SDL_QUIT received (Home, or the TV closing the app) - exiting\n");
                     g_should_exit   = true;
                     g_session_ended = true;
                     break;
@@ -1802,6 +1811,11 @@ int main(int argc, char *argv[])
                         ui_render_hint(g_renderer, "UP: stream stats   Back or L1+R1+L3+R3: main menu", opacity);
                     }
                 }
+
+                if (ds_notice_until && (int32_t)(ds_notice_until - SDL_GetTicks()) > 0)
+                    ui_render_hint(g_renderer,
+                        "Controller effects are off: turn the controller off and on to use it again",
+                        1.0f);
 
                 SDL_RenderPresent(g_renderer);
                 SDL_Delay(4);   // ~250Hz loop; keeps compositor alive without adding input latency
