@@ -88,13 +88,36 @@ static void b64_encode(const uint8_t *in, size_t in_len, char *out)
 static int parse_qt_bytearray(const char *val, uint8_t *out, int max_out)
 {
     static const char PREFIX[] = "@ByteArray(";
+
+    /* Qt wraps the whole value in quotes when it contains characters such
+     * as ';' or ','.  Skip leading whitespace and an optional opening quote. */
+    while (*val == ' ' || *val == '\t')
+        val++;
+    bool quoted = (*val == '"');
+    if (quoted)
+        val++;
+
     if (strncmp(val, PREFIX, sizeof(PREFIX) - 1) != 0)
         return -1;
 
     const char *p = val + sizeof(PREFIX) - 1;
+
+    /* The key bytes are random, so a raw ')' can appear INSIDE the data —
+     * Qt does not escape it.  The real terminator is the LAST ')' in the
+     * value, so find that instead of stopping at the first one. */
+    const char *end = p + strlen(p);
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t' ||
+                       end[-1] == '\r' || end[-1] == '\n'))
+        end--;
+    if (quoted && end > p && end[-1] == '"')
+        end--;
+    if (end <= p || end[-1] != ')')
+        return -1;
+    end--; /* now points at the closing ')' */
+
     int n = 0;
 
-    while (*p && *p != ')' && n < max_out)
+    while (p < end && n < max_out)
     {
         if (*p == '\\' && p[1])
         {
@@ -477,7 +500,9 @@ ChiakiImportResult config_try_import_chiaki_ini(
         return CI_PARSE_ERROR;
     }
     b64_encode(raw, (size_t)rk_len, registered_key_b64);
-    app_log_always("[IMPORT] registered_key: %d bytes → %s\n", rk_len, registered_key_b64);
+    /* Only the length is logged — the key itself is a secret. */
+    app_log_always("[IMPORT] registered_key: %d bytes%s\n", rk_len,
+                   rk_len == 16 ? "" : "  (WARNING: expected 16)");
 
     int rpk_len = parse_qt_bytearray(d.rp_key, raw, sizeof(raw));
     if (rpk_len < 0)
@@ -486,7 +511,8 @@ ChiakiImportResult config_try_import_chiaki_ini(
         return CI_PARSE_ERROR;
     }
     b64_encode(raw, (size_t)rpk_len, rp_key_b64);
-    app_log_always("[IMPORT] rp_key: %d bytes → %s\n", rpk_len, rp_key_b64);
+    app_log_always("[IMPORT] rp_key: %d bytes%s\n", rpk_len,
+                   rpk_len == 16 ? "" : "  (WARNING: expected 16)");
 
     if (d.server_mac[0])
     {
