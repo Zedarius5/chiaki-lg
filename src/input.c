@@ -78,20 +78,57 @@ typedef struct {
     uint32_t        tap_pending;    // chiaki button bit needing immediate release after tap
 } ChordState;
 
+// How a controller reports its buttons and axes.  This differs by controller
+// AND by which kernel driver the TV uses for it.
+typedef enum {
+    // Linux standard gamepad layout (hid-sony DS4, hid-playstation DualSense,
+    // xpad): BTN_SOUTH.., right stick on ABS_RX/RY, analog L2/R2 on ABS_Z/RZ.
+    LAYOUT_STANDARD,
+    // Xbox Wireless through webOS's HID driver (as found by the original
+    // author): right stick on ABS_Z/RZ, triggers on ABS_GAS/ABS_BRAKE.
+    LAYOUT_XBOX_WEBOS,
+    // A Sony controller (DualSense, or DS4 on some kernels) handled by the
+    // kernel's generic HID driver — common on TVs whose kernel predates the
+    // DualSense driver (Linux 5.12).  Buttons are numbered BTN_TRIGGER (0x120)
+    // upward in Sony's report order; right stick on ABS_Z/RZ, L2/R2 on ABS_RX/RY.
+    LAYOUT_SONY_GENERIC,
+} PadLayout;
+
+static const char *layout_name(PadLayout l)
+{
+    switch (l) {
+    case LAYOUT_XBOX_WEBOS:   return "xbox-webos";
+    case LAYOUT_SONY_GENERIC: return "sony-generic-hid";
+    default:                  return "standard";
+    }
+}
+
 typedef struct {
     int  fd;
     char path[64];
+    char name[128];
+    PadLayout layout;
     int  abs_min[ABS_CNT];
     int  abs_max[ABS_CNT];
     ChordState chord;
 } GamepadDev;
+
+#define SONY_VENDOR_ID  0x054c
+#define RESCAN_MS       2000   // look for newly connected controllers this often
+#define MAX_SEEN        32     // devices already reported in the log
 
 struct InputContext {
     ChiakiControllerState state;
     pthread_mutex_t       state_mutex;
 
     GamepadDev    pads[MAX_GAMEPADS];
-    int           num_pads;
+    int           num_pads;   // slots in use (fd may be -1 after a disconnect)
+
+    // "path|name" of every input device already described in the log, so the
+    // periodic rescan doesn't repeat itself.
+    char          seen[MAX_SEEN][200];
+    int           num_seen;
+    struct timespec last_scan;
 
     pthread_t     reader_thread;
     volatile bool running;
@@ -143,6 +180,39 @@ static bool apply_key_event(ChiakiControllerState *st, GamepadDev *pad,
 {
     bool pressed = (val != 0);
     ChordState *ch = &pad->chord;
+
+    // ── Sony controller on the generic HID driver ────────────────────────────
+    // Buttons arrive as BTN_TRIGGER + index, in the order of Sony's report:
+    // Square, Cross, Circle, Triangle, L1, R1, L2, R2, Create/Share, Options,
+    // L3, R3, PS, Touchpad click, Mute.
+    if (pad->layout == LAYOUT_SONY_GENERIC) {
+        static const uint32_t SONY_GENERIC_MAP[] = {
+            CHIAKI_CONTROLLER_BUTTON_BOX,       // 0x120 Square
+            CHIAKI_CONTROLLER_BUTTON_CROSS,     // 0x121 Cross
+            CHIAKI_CONTROLLER_BUTTON_MOON,      // 0x122 Circle
+            CHIAKI_CONTROLLER_BUTTON_PYRAMID,   // 0x123 Triangle
+            CHIAKI_CONTROLLER_BUTTON_L1,        // 0x124
+            CHIAKI_CONTROLLER_BUTTON_R1,        // 0x125
+            0,                                  // 0x126 L2 (analog axis used)
+            0,                                  // 0x127 R2 (analog axis used)
+            CHIAKI_CONTROLLER_BUTTON_SHARE,     // 0x128 Create / Share
+            CHIAKI_CONTROLLER_BUTTON_OPTIONS,   // 0x129
+            CHIAKI_CONTROLLER_BUTTON_L3,        // 0x12a
+            CHIAKI_CONTROLLER_BUTTON_R3,        // 0x12b
+            CHIAKI_CONTROLLER_BUTTON_PS,        // 0x12c
+            CHIAKI_CONTROLLER_BUTTON_TOUCHPAD,  // 0x12d touchpad click
+            0,                                  // 0x12e Mute (not sent)
+        };
+        if (code < BTN_TRIGGER ||
+            code >= BTN_TRIGGER + sizeof(SONY_GENERIC_MAP) / sizeof(SONY_GENERIC_MAP[0]))
+            return false;
+        uint32_t b = SONY_GENERIC_MAP[code - BTN_TRIGGER];
+        if (!b)
+            return false;
+        if (pressed) st->buttons |= b;
+        else         st->buttons &= ~b;
+        return true;
+    }
 
     // ── BTN_RECORD: Xbox Series capture button → Touchpad (direct, no chord) ─
     if (code == BTN_RECORD) {
@@ -245,33 +315,54 @@ static void apply_abs_event(ChiakiControllerState *st, GamepadDev *pad,
     int min = pad->abs_min[code];
     int max = pad->abs_max[code];
 
-    // Xbox Wireless Controller on webOS HID driver maps axes differently from
-    // standard xpad. Confirmed via diagnostic logging:
-    //   ABS_X  (0) = left stick X,  range 0-65535
-    //   ABS_Y  (1) = left stick Y,  range 0-65535
-    //   ABS_Z  (2) = right stick X, range 0-65535  (NOT L2!)
-    //   ABS_RZ (5) = right stick Y, range 0-65535  (NOT R2!)
-    //   ABS_GAS   (9)  = L2 trigger, range 0-1023
-    //   ABS_BRAKE (10) = R2 trigger, range 0-1023
-    //   ABS_RX (3) and ABS_RY (4) are not used by this driver.
+    // Triggers report 0..max; scale to 0..255.
+    #define TRIGGER_255(v) ((uint8_t)(max > min ? (((int64_t)((v) - min) * 255) / (max - min)) : 0))
+
     switch (code) {
-    case ABS_X:    st->left_x  = normalize_axis(val, min, max); break;
-    case ABS_Y:    st->left_y  = normalize_axis(val, min, max); break;
-    // Right stick — standard mapping (DualSense / DualShock via hid-sony)
-    case ABS_RX:   st->right_x = normalize_axis(val, min, max); break;
-    case ABS_RY:   st->right_y = normalize_axis(val, min, max); break;
-    // Right stick — Xbox Wireless via webOS HID driver uses ABS_Z/ABS_RZ for sticks
-    case ABS_Z:    st->right_x = normalize_axis(val, min, max); break;
-    case ABS_RZ:   st->right_y = normalize_axis(val, min, max); break;
-    // Triggers — Xbox Wireless via webOS HID uses ABS_GAS/ABS_BRAKE (range 0-1023)
-    case 9:  /* ABS_GAS   — R2 (swapped on webOS HID driver) */
-        if (max > min)
-            st->r2_state = (uint8_t)(((int64_t)(val - min) * 255) / (max - min));
+    case ABS_X: st->left_x = normalize_axis(val, min, max); return;
+    case ABS_Y: st->left_y = normalize_axis(val, min, max); return;
+    default: break;
+    }
+
+    switch (pad->layout) {
+    case LAYOUT_STANDARD:
+        // hid-sony / hid-playstation / xpad
+        switch (code) {
+        case ABS_RX: st->right_x  = normalize_axis(val, min, max); return;
+        case ABS_RY: st->right_y  = normalize_axis(val, min, max); return;
+        case ABS_Z:  st->l2_state = TRIGGER_255(val); return;
+        case ABS_RZ: st->r2_state = TRIGGER_255(val); return;
+        default: break;
+        }
         break;
-    case 10: /* ABS_BRAKE — L2 (swapped on webOS HID driver) */
-        if (max > min)
-            st->l2_state = (uint8_t)(((int64_t)(val - min) * 255) / (max - min));
+
+    case LAYOUT_SONY_GENERIC:
+        // Generic HID: right stick on Z/RZ, triggers on RX/RY
+        switch (code) {
+        case ABS_Z:  st->right_x  = normalize_axis(val, min, max); return;
+        case ABS_RZ: st->right_y  = normalize_axis(val, min, max); return;
+        case ABS_RX: st->l2_state = TRIGGER_255(val); return;
+        case ABS_RY: st->r2_state = TRIGGER_255(val); return;
+        default: break;
+        }
         break;
+
+    case LAYOUT_XBOX_WEBOS:
+        // Xbox Wireless on webOS's HID driver, confirmed by the original
+        // author's diagnostic logging: right stick on Z/RZ (0-65535),
+        // ABS_GAS (9) = R2 and ABS_BRAKE (10) = L2 (0-1023).
+        switch (code) {
+        case ABS_Z:  st->right_x  = normalize_axis(val, min, max); return;
+        case ABS_RZ: st->right_y  = normalize_axis(val, min, max); return;
+        case 9:      st->r2_state = TRIGGER_255(val); return;   // ABS_GAS
+        case 10:     st->l2_state = TRIGGER_255(val); return;   // ABS_BRAKE
+        default: break;
+        }
+        break;
+    }
+    #undef TRIGGER_255
+
+    switch (code) {
     case ABS_HAT0X:
         st->buttons &= ~(CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT |
                          CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT);
@@ -288,12 +379,17 @@ static void apply_abs_event(ChiakiControllerState *st, GamepadDev *pad,
     }
 }
 
+static void scan_gamepads(InputContext *ctx);
+
 // ── Evdev reader thread ────────────────────────────────────────────────────────
 static void *evdev_reader(void *arg)
 {
     InputContext *ctx = (InputContext *)arg;
 
     while (ctx->running) {
+        if (ms_elapsed(&ctx->last_scan) >= RESCAN_MS)
+            scan_gamepads(ctx);
+
         fd_set rfds;
         FD_ZERO(&rfds);
         int maxfd = -1;
@@ -334,9 +430,16 @@ static void *evdev_reader(void *arg)
             ssize_t n = read(ctx->pads[i].fd, &ev, sizeof(ev));
             if (n < 0) {
                 if (errno == EAGAIN || errno == EINTR) continue;
-                app_log("[INPUT] Gamepad %s disconnected\n", ctx->pads[i].path);
+                app_log_always("[INPUT] Gamepad \"%s\" disconnected\n", ctx->pads[i].name);
                 close(ctx->pads[i].fd);
                 ctx->pads[i].fd = -1;
+                // Release everything so no button stays "held" on the PS5.
+                pthread_mutex_lock(&ctx->state_mutex);
+                chiaki_controller_state_set_idle(&ctx->state);
+                ChiakiControllerState idle = ctx->state;
+                pthread_mutex_unlock(&ctx->state_mutex);
+                if (ctx->session)
+                    chiaki_session_set_controller_state(ctx->session, &idle);
                 continue;
             }
             if (n != sizeof(ev)) continue;
@@ -370,72 +473,145 @@ static void *evdev_reader(void *arg)
     return NULL;
 }
 
-// ── Check if evdev node is a physical gamepad ──────────────────────────────────
-static bool is_gamepad(int fd, const char *name)
+// ── Log each input device once ────────────────────────────────────────────────
+// Returns true the first time a given path+name is seen.
+static bool first_sighting(InputContext *ctx, const char *path, const char *name)
 {
-    // Skip the virtual LGE/LG mirrored devices that webOS hidd creates.
-    // These are system-managed views of the physical controller; hidd still
-    // intercepts B→Back / A→OK at the protocol level for these nodes.
-    // The physical evdev node (e.g., "Sony DualSense") is what we want.
-    if (strncmp(name, "LGE", 3) == 0 || strncmp(name, "LG ", 3) == 0) {
-        app_log("[INPUT] Ignoring virtual LG device: \"%s\"\n", name);
-        return false;
-    }
+    char key[200];
+    snprintf(key, sizeof(key), "%s|%s", path, name);
+    for (int i = 0; i < ctx->num_seen; i++)
+        if (strcmp(ctx->seen[i], key) == 0)
+            return false;
+    if (ctx->num_seen < MAX_SEEN)
+        snprintf(ctx->seen[ctx->num_seen++], sizeof(ctx->seen[0]), "%s", key);
+    return true;
+}
+
+// ── Decide whether an evdev node is a gamepad, and which layout it uses ───────
+// Always logs its reasoning (once per device) so a missing controller can be
+// diagnosed from /tmp/chiaki.log at the default log level.
+static bool classify_gamepad(int fd, const char *name, bool log_it, PadLayout *layout)
+{
+    struct input_id id;
+    memset(&id, 0, sizeof(id));
+    ioctl(fd, EVIOCGID, &id);
 
     uint8_t keybits[(KEY_MAX + 7) / 8];
     memset(keybits, 0, sizeof(keybits));
     ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits);
 
-    // Must have BTN_SOUTH (A/Cross) AND analog sticks (ABS_X+ABS_Y) to be a gamepad.
-    // Checking BTN_SOUTH alone lets through TV peripheral devices (IoT keypads,
-    // Bluetooth audio sources, etc.) that happen to have 0x130 set.
-    if (!EVDEV_BITS_TEST(keybits, BTN_SOUTH))
-        return false;
-
     uint8_t absbits[(ABS_MAX + 7) / 8];
     memset(absbits, 0, sizeof(absbits));
     ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbits)), absbits);
 
-    bool has_sticks = EVDEV_BITS_TEST(absbits, ABS_X) && EVDEV_BITS_TEST(absbits, ABS_Y);
-    if (!has_sticks) {
-        app_log("[INPUT] Skipping \"%s\" - no analog sticks (ABS_X/Y)\n", name);
+    bool has_south   = EVDEV_BITS_TEST(keybits, BTN_SOUTH);
+    bool has_trigger = EVDEV_BITS_TEST(keybits, BTN_TRIGGER);
+    bool has_sticks  = EVDEV_BITS_TEST(absbits, ABS_X) && EVDEV_BITS_TEST(absbits, ABS_Y);
+    bool has_gas     = EVDEV_BITS_TEST(absbits, 9) || EVDEV_BITS_TEST(absbits, 10);
+
+    if (log_it)
+        app_log_always("[INPUT] Device \"%s\" vendor=%04x product=%04x "
+                       "south=%d trigger=%d sticks=%d gas/brake=%d\n",
+                       name, id.vendor, id.product,
+                       has_south, has_trigger, has_sticks, has_gas);
+
+    // Skip the virtual LGE/LG mirrored devices that webOS hidd creates.
+    // These are system-managed views of the physical controller; hidd still
+    // intercepts B→Back / A→OK at the protocol level for these nodes.
+    if (strncmp(name, "LGE", 3) == 0 || strncmp(name, "LG ", 3) == 0) {
+        if (log_it) app_log_always("[INPUT]   -> skipped: LG virtual device\n");
         return false;
     }
+
+    // Must have analog sticks — filters out TV remotes, keypads, audio
+    // devices and a DualSense's separate touchpad / motion-sensor nodes.
+    if (!has_sticks) {
+        if (log_it) app_log_always("[INPUT]   -> skipped: no analog sticks\n");
+        return false;
+    }
+
+    if (has_south) {
+        *layout = has_gas ? LAYOUT_XBOX_WEBOS : LAYOUT_STANDARD;
+    } else if (has_trigger && id.vendor == SONY_VENDOR_ID) {
+        *layout = LAYOUT_SONY_GENERIC;
+    } else {
+        if (log_it) app_log_always("[INPUT]   -> skipped: unrecognised button layout\n");
+        return false;
+    }
+
+    if (log_it) app_log_always("[INPUT]   -> gamepad, layout %s\n", layout_name(*layout));
     return true;
 }
 
-// ── Open and exclusively grab all physical gamepads ───────────────────────────
-static void open_gamepads(InputContext *ctx)
+static bool path_is_open(InputContext *ctx, const char *path)
 {
-    ctx->num_pads = 0;
-    for (int i = 0; i < MAX_GAMEPADS; i++) {
-        ctx->pads[i].fd = -1;
-        ctx->pads[i].path[0] = '\0';
-        memset(&ctx->pads[i].chord, 0, sizeof(ChordState));
-    }
+    for (int i = 0; i < ctx->num_pads; i++)
+        if (ctx->pads[i].fd >= 0 && strcmp(ctx->pads[i].path, path) == 0)
+            return true;
+    return false;
+}
+
+static GamepadDev *free_slot(InputContext *ctx)
+{
+    for (int i = 0; i < ctx->num_pads; i++)
+        if (ctx->pads[i].fd < 0)
+            return &ctx->pads[i];
+    if (ctx->num_pads < MAX_GAMEPADS)
+        return &ctx->pads[ctx->num_pads++];
+    return NULL;
+}
+
+// ── Find and exclusively grab gamepads not already open ───────────────────────
+// Called at startup and then every RESCAN_MS from the reader thread, so a
+// controller that connects (or wakes up and reconnects) after the app has
+// started is still picked up.
+static void scan_gamepads(InputContext *ctx)
+{
+    get_monotonic(&ctx->last_scan);
 
     DIR *dir = opendir("/dev/input");
     if (!dir) {
-        app_log("[INPUT] opendir(/dev/input) failed: %s\n", strerror(errno));
+        static bool logged = false;
+        if (!logged) {
+            app_log_always("[INPUT] opendir(/dev/input) failed: %s\n", strerror(errno));
+            logged = true;
+        }
         return;
     }
 
     struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL && ctx->num_pads < MAX_GAMEPADS) {
+    while ((ent = readdir(dir)) != NULL) {
         if (strncmp(ent->d_name, "event", 5) != 0) continue;
 
         char path[64];
         snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
+        if (path_is_open(ctx, path)) continue;
 
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) continue;
+        if (fd < 0) {
+            if (first_sighting(ctx, path, "(unopenable)"))
+                app_log_always("[INPUT] Cannot open %s: %s\n", path, strerror(errno));
+            continue;
+        }
 
-        char devname[256] = {0};
+        char devname[128] = {0};
         ioctl(fd, EVIOCGNAME(sizeof(devname) - 1), devname);
 
-        if (!is_gamepad(fd, devname)) { close(fd); continue; }
+        PadLayout layout = LAYOUT_STANDARD;
+        bool log_it = first_sighting(ctx, path, devname);
+        if (!classify_gamepad(fd, devname, log_it, &layout)) { close(fd); continue; }
 
-        GamepadDev *pad = &ctx->pads[ctx->num_pads];
+        GamepadDev *pad = free_slot(ctx);
+        if (!pad) {
+            app_log_always("[INPUT] Already using %d gamepads - ignoring \"%s\"\n",
+                           MAX_GAMEPADS, devname);
+            close(fd);
+            break;
+        }
+
+        memset(pad, 0, sizeof(*pad));
+        pad->layout = layout;
+        snprintf(pad->name, sizeof(pad->name), "%s", devname);
 
         // Read axis ranges for proper normalization
         for (int axis = 0; axis < ABS_CNT; axis++) {
@@ -446,38 +622,21 @@ static void open_gamepads(InputContext *ctx)
             }
         }
 
-        // EVIOCGRAB: take exclusive ownership.
-        // Once grabbed, webOS's hidd daemon and Wayland compositor can no longer
-        // see events from this device — B→Back, A→OK, Guide→Home system
-        // interceptions are all suppressed.  Only our process receives events.
-        //
-        // Because SDL also opens /dev/input/event* for its joystick subsystem,
-        // SDL's fd will stop receiving events after our grab. That is intentional:
-        // we read and route events ourselves in evdev_reader(), completely
-        // bypassing SDL's SDL_CONTROLLERBUTTON path.
-        if (ioctl(fd, EVIOCGRAB, 1) < 0) {
-            app_log("[INPUT] EVIOCGRAB FAILED for \"%s\" %s: %s\n",
-                    devname, path, strerror(errno));
-            app_log("[INPUT] System button intercept (B=Back, A=OK) may still occur\n");
-        } else {
-            app_log("[INPUT] EVIOCGRAB OK — exclusive control of \"%s\" (%s)\n",
-                    devname, path);
-        }
+        // EVIOCGRAB: take exclusive ownership so webOS's hidd daemon and the
+        // compositor no longer see this device — B→Back, A→OK and Guide→Home
+        // system interceptions are suppressed.  Only our process receives
+        // events, which are routed in evdev_reader().
+        if (ioctl(fd, EVIOCGRAB, 1) < 0)
+            app_log_always("[INPUT] EVIOCGRAB FAILED for \"%s\" %s: %s "
+                           "(system may still react to some buttons)\n",
+                           devname, path, strerror(errno));
 
         snprintf(pad->path, sizeof(pad->path), "%s", path);
         pad->fd = fd;
-        ctx->num_pads++;
-        app_log("[INPUT] Opened gamepad: \"%s\" @ %s\n", devname, path);
+        app_log_always("[INPUT] Using gamepad \"%s\" @ %s (layout %s)\n",
+                       devname, path, layout_name(layout));
     }
     closedir(dir);
-
-    if (ctx->num_pads == 0)
-        app_log("[INPUT] No physical gamepads found — TV remote only\n");
-    else {
-        app_log("[INPUT] %d gamepad(s) grabbed exclusively\n", ctx->num_pads);
-        app_log("[INPUT] Touchpad: Select+Start chord (%dms window) + BTN_RECORD direct\n",
-                CHORD_WINDOW_MS);
-    }
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────────
@@ -491,8 +650,16 @@ InputContext *input_init(void)
     pthread_mutex_init(&ctx->state_mutex, NULL);
     ctx->running = true;
     ctx->session = NULL;
+    for (int i = 0; i < MAX_GAMEPADS; i++)
+        ctx->pads[i].fd = -1;
 
-    open_gamepads(ctx);
+    scan_gamepads(ctx);
+    bool any = false;
+    for (int i = 0; i < ctx->num_pads; i++)
+        if (ctx->pads[i].fd >= 0) any = true;
+    if (!any)
+        app_log_always("[INPUT] No gamepad found yet - will keep looking every %d s\n",
+                       RESCAN_MS / 1000);
 
     pthread_create(&ctx->reader_thread, NULL, evdev_reader, ctx);
     return ctx;
