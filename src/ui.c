@@ -1057,6 +1057,50 @@ void ui_render_loading(SDL_Renderer *r, const char *base_text)
     draw_text_centered(r, cx, cy + 116, "Please wait", 2);
 }
 
+void ui_render_message(SDL_Renderer *r, const char *title, const char *detail)
+{
+    int sw = SCREEN_W, sh = SCREEN_H;
+    (void)SDL_GetRendererOutputSize(r, &sw, &sh);
+
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+    set_color(r, COL_BG);
+    fill_rect(r, 0, 0, sw, sh);
+
+    set_color(r, COL_ACCENT);
+    fill_rect(r, 0, 0, sw, 6);
+
+    set_color(r, COL_TEXT_FAINT);
+    draw_text(r, 40, 30, "CHIAKI", 3);
+
+    int cx = sw / 2;
+    int y  = sh / 2 - 120;
+
+    set_color(r, COL_TEXT);
+    draw_text_centered(r, cx, y, title ? title : "", 4);
+    y += 90;
+
+    /* Detail text: one centred line per '\n'-separated segment. */
+    set_color(r, COL_TEXT_DIM);
+    if (detail) {
+        char line[256];
+        const char *p = detail;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            if (len >= sizeof(line)) len = sizeof(line) - 1;
+            memcpy(line, p, len);
+            line[len] = '\0';
+            draw_text_centered(r, cx, y, line, 2);
+            y += 34;
+            if (!nl) break;
+            p = nl + 1;
+        }
+    }
+
+    set_color(r, COL_TEXT_FAINT);
+    draw_text_centered(r, cx, sh - 90, "Press any button to close", 2);
+}
+
 /* ══════════════════════════════════════════════════════════════════════════
  * Stats overlay
  * ══════════════════════════════════════════════════════════════════════════ */

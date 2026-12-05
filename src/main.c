@@ -927,26 +927,178 @@ static const char *detect_webos_ss4s_module(void)
 }
 
 // ── Reconnect decision ────────────────────────────────────────────────────────
-// Returns true if the session should be retried based on the quit reason.
-// We reconnect on transient network errors, not on deliberate user/PS5 quits.
-static bool should_reconnect(ChiakiQuitReason reason)
+// Give up after this many attempts in a row that never produced video.
+// Before this cap existed the app retried forever, which looked like an
+// endless "Connecting" / "Starting stream" cycle with no way out.
+#define MAX_FAILED_ATTEMPTS 3
+
+// Quit reasons where retrying cannot help — the PS5 has said no.
+static bool is_permanent_failure(ChiakiQuitReason reason)
 {
     switch (reason) {
-    // These are deliberate stops — don't reconnect.
-    case CHIAKI_QUIT_REASON_STOPPED:
-        return false;
-
-
-    // PS5 kicked us because another client connected (or session was stolen).
-    // Reconnecting immediately would loop forever; exit cleanly.
+    case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE:
+    case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_VERSION_MISMATCH:
     case CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN:
-        app_log("[APP] PS5 requested session end (another client may have connected)\n");
-        return false;
-
-    // Network / stream errors — worth a retry, unless PS5 went to Rest Mode.
+    case CHIAKI_QUIT_REASON_CTRL_CONNECT_FAILED:
+    case CHIAKI_QUIT_REASON_CTRL_CONNECTION_REFUSED:
+    case CHIAKI_QUIT_REASON_PSN_REGIST_FAILED:
+        return true;
     default:
-        return !g_ps5_sleeping;
+        return false;
     }
+}
+
+// Plain-language explanation shown on screen when we stop trying.
+// The built-in font is ASCII only.
+static void quit_reason_message(ChiakiQuitReason reason,
+                                const char **title, const char **detail)
+{
+    switch (reason) {
+    case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE:
+        *title  = "PS5 is busy";
+        *detail = "Remote Play is already in use by another device.\n"
+                  "Close chiaki-ng or the PS Remote Play app on other devices,\n"
+                  "wait a few seconds, then try again.";
+        break;
+    case CHIAKI_QUIT_REASON_CTRL_CONNECT_FAILED:
+    case CHIAKI_QUIT_REASON_CTRL_CONNECTION_REFUSED:
+    case CHIAKI_QUIT_REASON_CTRL_UNKNOWN:
+        *title  = "PS5 refused the login";
+        *detail = "Usually another device is still connected - close it and retry.\n"
+                  "If nothing else is connected, re-register the PS5 in chiaki-ng\n"
+                  "and import a fresh export.";
+        break;
+    case CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN:
+        *title  = "PS5 ended the session";
+        *detail = "Another device may have connected to the PS5.";
+        break;
+    case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_VERSION_MISMATCH:
+        *title  = "Remote Play version mismatch";
+        *detail = "Update the PS5 system software, then try again.";
+        break;
+    case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_CRASH:
+        *title  = "Remote Play crashed on the PS5";
+        *detail = "Restart the PS5, then try again.";
+        break;
+    case CHIAKI_QUIT_REASON_SESSION_REQUEST_CONNECTION_REFUSED:
+        *title  = "Can't reach the PS5";
+        *detail = "Check the IP address in the launcher, and that Remote Play is on:\n"
+                  "PS5 Settings > System > Remote Play.";
+        break;
+    case CHIAKI_QUIT_REASON_PSN_REGIST_FAILED:
+        *title  = "Registration rejected";
+        *detail = "Re-register the PS5 in chiaki-ng and import a fresh export.";
+        break;
+    default:
+        *title  = "Connection failed";
+        *detail = "Couldn't start a stream after several tries.\n"
+                  "Check that the PS5 is on and on the same network as the TV.";
+        break;
+    }
+}
+
+// Back / Escape on the remote, or Home (arrives as SDL_QUIT).
+static bool is_cancel_event(const SDL_Event *ev)
+{
+    if (ev->type == SDL_QUIT)
+        return true;
+    return ev->type == SDL_KEYDOWN &&
+           (ev->key.keysym.sym == (SDL_Keycode)1073742094 ||   // WEBOS_KEY_BACK
+            ev->key.keysym.sym == SDLK_ESCAPE);
+}
+
+// Keep the loading screen animated for `ms` while still listening for
+// Back/Home.  Returns false (and sets g_should_exit) if the user cancelled.
+static bool wait_cancellable(Uint32 ms, const char *text)
+{
+    Uint32 end = SDL_GetTicks() + ms;
+    SDL_Event ev;
+    while (SDL_GetTicks() < end) {
+        while (SDL_PollEvent(&ev)) {
+            if (is_cancel_event(&ev)) {
+                app_log_always("[APP] Cancelled by user\n");
+                g_should_exit = true;
+                return false;
+            }
+        }
+        ui_render_loading(g_renderer, text);
+        SDL_RenderPresent(g_renderer);
+        SDL_Delay(16);
+    }
+    return true;
+}
+
+// Show an explanation and wait for a remote button press (or 2 minutes).
+static void show_message_until_key(const char *title, const char *detail)
+{
+    app_log_always("[APP] Showing message: %s\n", title);
+    SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+    Uint32 start = SDL_GetTicks();
+    SDL_Event ev;
+    for (;;) {
+        Uint32 now = SDL_GetTicks();
+        if (now - start > 120000)
+            break;
+        bool done = false;
+        while (SDL_PollEvent(&ev)) {
+            // Ignore input for the first half second so a key that was
+            // already held down doesn't dismiss the message instantly.
+            if (now - start < 500)
+                continue;
+            if (ev.type == SDL_QUIT || ev.type == SDL_KEYDOWN)
+                done = true;
+        }
+        if (done)
+            break;
+        ui_render_message(g_renderer, title, detail);
+        SDL_RenderPresent(g_renderer);
+        SDL_Delay(16);
+    }
+}
+
+// Is the PS5's Remote Play port accepting connections?  Waits up to timeout_ms.
+static bool ps5_port_open(const struct sockaddr_in *sa, int timeout_ms)
+{
+    int probe = socket(AF_INET, SOCK_STREAM, 0);
+    if (probe < 0) {
+        app_log("[WAKEUP] probe: socket() failed: %s\n", strerror(errno));
+        return false;
+    }
+    int flags = fcntl(probe, F_GETFL, 0);
+    fcntl(probe, F_SETFL, flags | O_NONBLOCK);
+
+    bool open = false;
+    int rc = connect(probe, (const struct sockaddr *)sa, sizeof(*sa));
+    if (rc == 0) {
+        open = true;
+    } else if (errno == EINPROGRESS) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(probe, &wfds);
+        struct timeval tv = { .tv_sec = timeout_ms / 1000,
+                              .tv_usec = (timeout_ms % 1000) * 1000 };
+        int sel = select(probe + 1, NULL, &wfds, NULL, &tv);
+        if (sel > 0) {
+            int err2 = 0;
+            socklen_t len = sizeof(err2);
+            getsockopt(probe, SOL_SOCKET, SO_ERROR, &err2, &len);
+            if (err2 == 0)
+                open = true;
+            else
+                app_log("[WAKEUP] probe: %s (errno=%d)\n",
+                        err2 == ECONNREFUSED ? "ECONNREFUSED - PS5 NIC up, port 9295 closed"
+                                             : strerror(err2), err2);
+        } else if (sel == 0) {
+            app_log("[WAKEUP] probe: select timeout - PS5 not yet reachable\n");
+        } else {
+            app_log("[WAKEUP] probe: select error: %s\n", strerror(errno));
+        }
+    } else {
+        app_log("[WAKEUP] probe: connect immediate error: %s (errno=%d)\n",
+                strerror(errno), errno);
+    }
+    close(probe);
+    return open;
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -1286,6 +1438,7 @@ int main(int argc, char *argv[])
     // SIGTERM) or the PS5 requests a clean disconnect.  On network errors we
     // wait a few seconds and retry so webOS doesn't need to relaunch the app.
     int attempt = 0;
+    int failed_attempts = 0;   // consecutive attempts that never showed video
     while (!g_should_exit)
     {
         attempt++;
@@ -1313,107 +1466,77 @@ int main(int argc, char *argv[])
         // Resend the wakeup packet every 5s in case the first UDP was lost.
         if (cfg.wakeup && attempt == 1)
         {
-            if (cfg.psn_refresh_token && cfg.psn_refresh_token[0])
-                do_psn_wakeup(&cfg, &chiaki_log);
-            else
-                do_wakeup(&cfg, &chiaki_log);
-
-            Uint32 deadline      = SDL_GetTicks() + (Uint32)cfg.wakeup_delay_ms;
-            Uint32 next_wakeup   = SDL_GetTicks() + 5000;
-            app_log_always("[WAKEUP] Waiting up to %dms for PS5 to become ready...\n",
-                    cfg.wakeup_delay_ms);
-            bool ps5_ready = false;
-            SDL_Event ev;
-
             struct sockaddr_in sa;
             memset(&sa, 0, sizeof(sa));
             sa.sin_family = AF_INET;
             sa.sin_port   = htons(9295);
             inet_pton(AF_INET, cfg.host, &sa.sin_addr);
 
-            while (!g_should_exit && SDL_GetTicks() < deadline)
+            // Already awake?  Skip the wakeup entirely.  This matters for PSN
+            // cloud wakeup in particular: it opens a Remote Play session on the
+            // PS5 through Sony's servers, which then collides with our own
+            // connection ("Remote Play on Console is already in use").
+            if (ps5_port_open(&sa, 1000))
             {
-                while (SDL_PollEvent(&ev))
-                    if (ev.type == SDL_QUIT) { g_should_exit = true; break; }
-                if (g_should_exit) break;
-
-                ui_render_loading(g_renderer, "Waking console");
-                SDL_RenderPresent(g_renderer);
-
-                if (SDL_GetTicks() >= next_wakeup)
-                {
-                    do_wakeup(&cfg, &chiaki_log);
-                    next_wakeup = SDL_GetTicks() + 5000;
-                }
-
-                int probe = socket(AF_INET, SOCK_STREAM, 0);
-                if (probe < 0)
-                {
-                    app_log("[WAKEUP] probe: socket() failed: %s\n", strerror(errno));
-                    SDL_Delay(500);
-                    continue;
-                }
-                int flags = fcntl(probe, F_GETFL, 0);
-                fcntl(probe, F_SETFL, flags | O_NONBLOCK);
-
-                int rc = connect(probe, (struct sockaddr *)&sa, sizeof(sa));
-                if (rc == 0)
-                {
-                    close(probe);
-                    app_log_always("[WAKEUP] PS5 is ready (port 9295 open)\n");
-                    ps5_ready = true;
-                    break;
-                }
-                else if (errno == EINPROGRESS)
-                {
-                    fd_set wfds;
-                    FD_ZERO(&wfds);
-                    FD_SET(probe, &wfds);
-                    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-                    int sel = select(probe + 1, NULL, &wfds, NULL, &tv);
-                    if (sel > 0)
-                    {
-                        int err2 = 0;
-                        socklen_t len = sizeof(err2);
-                        getsockopt(probe, SOL_SOCKET, SO_ERROR, &err2, &len);
-                        if (err2 == 0)
-                        {
-                            close(probe);
-                            app_log_always("[WAKEUP] PS5 is ready (port 9295 open)\n");
-                            ps5_ready = true;
-                            break;
-                        }
-                        app_log("[WAKEUP] probe: %s (errno=%d)\n",
-                                err2 == ECONNREFUSED ? "ECONNREFUSED — PS5 NIC up, port 9295 closed"
-                                                     : strerror(err2), err2);
-                    }
-                    else if (sel == 0)
-                    {
-                        app_log("[WAKEUP] probe: select timeout — PS5 not yet reachable\n");
-                    }
-                    else
-                    {
-                        app_log("[WAKEUP] probe: select error: %s\n", strerror(errno));
-                    }
-                }
-                else
-                {
-                    app_log("[WAKEUP] probe: connect immediate error: %s (errno=%d)\n",
-                            strerror(errno), errno);
-                }
-                close(probe);
-                SDL_Delay(500);
+                app_log_always("[WAKEUP] PS5 already awake - skipping wakeup\n");
             }
-            if (!ps5_ready && !g_should_exit)
-                app_log_always("[WAKEUP] Deadline reached — attempting connection anyway\n");
+            else
+            {
+                if (cfg.psn_refresh_token && cfg.psn_refresh_token[0])
+                    do_psn_wakeup(&cfg, &chiaki_log);
+                else
+                    do_wakeup(&cfg, &chiaki_log);
+
+                Uint32 deadline    = SDL_GetTicks() + (Uint32)cfg.wakeup_delay_ms;
+                Uint32 next_wakeup = SDL_GetTicks() + 5000;
+                app_log_always("[WAKEUP] Waiting up to %dms for PS5 to become ready...\n",
+                        cfg.wakeup_delay_ms);
+                bool ps5_ready = false;
+                SDL_Event ev;
+
+                while (!g_should_exit && SDL_GetTicks() < deadline)
+                {
+                    while (SDL_PollEvent(&ev))
+                        if (is_cancel_event(&ev)) { g_should_exit = true; break; }
+                    if (g_should_exit) break;
+
+                    ui_render_loading(g_renderer, "Waking console");
+                    SDL_RenderPresent(g_renderer);
+
+                    if (SDL_GetTicks() >= next_wakeup)
+                    {
+                        do_wakeup(&cfg, &chiaki_log);
+                        next_wakeup = SDL_GetTicks() + 5000;
+                    }
+
+                    if (ps5_port_open(&sa, 1000))
+                    {
+                        app_log_always("[WAKEUP] PS5 is ready (port 9295 open)\n");
+                        ps5_ready = true;
+                        break;
+                    }
+                    SDL_Delay(500);
+                }
+                if (!ps5_ready && !g_should_exit)
+                    app_log_always("[WAKEUP] Deadline reached - attempting connection anyway\n");
+            }
+            if (g_should_exit)
+                break;
         }
 
         ChiakiErrorCode err = chiaki_session_init(&g_session, &info, &chiaki_log);
         if (err != CHIAKI_ERR_SUCCESS)
         {
-            app_log("[APP] chiaki_session_init failed: %s\n", chiaki_error_string(err));
-            // Transient failure — wait and retry
-            SDL_Delay(5000);
+            app_log_always("[APP] chiaki_session_init failed: %s\n", chiaki_error_string(err));
+            if (++failed_attempts >= MAX_FAILED_ATTEMPTS)
+            {
+                show_message_until_key("Connection failed",
+                    "Couldn't start a session with the PS5.\n"
+                    "Check that it is on and on the same network as the TV.");
+                break;
+            }
+            if (!wait_cancellable(5000, "Retrying"))
+                break;
             continue;
         }
 
@@ -1432,9 +1555,17 @@ int main(int argc, char *argv[])
         err = chiaki_session_start(&g_session);
         if (err != CHIAKI_ERR_SUCCESS)
         {
-            app_log("[APP] chiaki_session_start failed: %s\n", chiaki_error_string(err));
+            app_log_always("[APP] chiaki_session_start failed: %s\n", chiaki_error_string(err));
             chiaki_session_fini(&g_session);
-            SDL_Delay(5000);
+            if (++failed_attempts >= MAX_FAILED_ATTEMPTS)
+            {
+                show_message_until_key("Connection failed",
+                    "Couldn't start a session with the PS5.\n"
+                    "Check that it is on and on the same network as the TV.");
+                break;
+            }
+            if (!wait_cancellable(5000, "Retrying"))
+                break;
             continue;
         }
 
@@ -1599,17 +1730,32 @@ int main(int argc, char *argv[])
         chiaki_session_fini(&g_session);
 
         // ── Reconnect decision ────────────────────────────────────────────────
-        if (!g_should_exit && should_reconnect(g_quit_reason))
-        {
-            app_log_always("[APP] Session ended due to network error — retrying in 4s...\n");
-            SDL_Delay(4000);
-            // Continue the outer while loop → new attempt
-        }
+        // User quit, deliberate stop, or PS5 went to Rest Mode: just leave.
+        if (g_should_exit || g_ps5_sleeping ||
+            g_quit_reason == CHIAKI_QUIT_REASON_STOPPED)
+            break;
+
+        // A stream that was running and then dropped is worth retrying;
+        // a connection that never got as far as video counts as a failure.
+        if (g_have_video_frame)
+            failed_attempts = 0;
         else
+            failed_attempts++;
+
+        if (is_permanent_failure(g_quit_reason) ||
+            failed_attempts >= MAX_FAILED_ATTEMPTS)
         {
-            // Deliberate exit (SIGTERM, Home, PS5 kick) — leave the loop.
+            const char *title, *detail;
+            quit_reason_message(g_quit_reason, &title, &detail);
+            show_message_until_key(title, detail);
             break;
         }
+
+        app_log_always("[APP] Session ended (%s) - retrying in 4s (failed attempts: %d/%d)\n",
+                       chiaki_quit_reason_string(g_quit_reason),
+                       failed_attempts, MAX_FAILED_ATTEMPTS);
+        if (!wait_cancellable(4000, "Reconnecting"))
+            break;
     }
 
 cleanup_session_ctx:

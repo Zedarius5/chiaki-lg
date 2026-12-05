@@ -15,6 +15,10 @@ typedef enum {
 // This draws, but does NOT call SDL_RenderPresent().
 void ui_render_loading(SDL_Renderer *renderer, const char *base_text);
 
+// Fullscreen message (e.g. why a connection failed).  Title is drawn large,
+// detail may contain '\n' for multiple lines.  Does NOT call SDL_RenderPresent().
+void ui_render_message(SDL_Renderer *renderer, const char *title, const char *detail);
+
 // Show the launcher/setup screen.
 // Displayed on every launch. Lets the user:
 //  - enter PS5 IP address
