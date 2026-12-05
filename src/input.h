@@ -24,6 +24,31 @@ unsigned input_button_presses(InputContext *ctx);
 // "end the stream and go back to the main menu".
 bool input_take_menu_request(InputContext *ctx);
 
+// ── DualSense rumble, adaptive triggers and lightbar ───────────────────────
+// Only does anything when a DualSense is connected over Bluetooth and its raw
+// HID node could be opened.  Safe to call from any thread; reports are sent
+// from the input thread.
+
+// True when a DualSense's raw HID node is open (so the PS5 should be told the
+// controller is a DualSense).
+bool input_dualsense_connected(InputContext *ctx);
+
+// CHIAKI_EVENT_TRIGGER_EFFECTS.
+void input_ds_trigger_effects(InputContext *ctx,
+                              uint8_t type_left,  const uint8_t left[10],
+                              uint8_t type_right, const uint8_t right[10]);
+// CHIAKI_EVENT_RUMBLE (left = low-frequency, right = high-frequency motor).
+void input_ds_rumble(InputContext *ctx, uint8_t left, uint8_t right);
+// One frame from the session's haptics sink (stereo int16), played as rumble.
+void input_ds_haptics_frame(InputContext *ctx, const uint8_t *buf, size_t size);
+// CHIAKI_EVENT_LED_COLOR.
+void input_ds_led(InputContext *ctx, const uint8_t rgb[3]);
+// CHIAKI_EVENT_HAPTIC_INTENSITY / CHIAKI_EVENT_TRIGGER_INTENSITY.
+void input_ds_haptic_intensity(InputContext *ctx, ChiakiDualSenseEffectIntensity v);
+void input_ds_trigger_intensity(InputContext *ctx, ChiakiDualSenseEffectIntensity v);
+// End of a stream: loosen the triggers, stop the motors, reset intensities.
+void input_ds_reset(InputContext *ctx);
+
 // Handle SDL keyboard events from the TV remote only.
 // Gamepad buttons/axes are handled internally via direct evdev + EVIOCGRAB.
 void input_handle_event(SDL_Event *ev, InputContext *ctx, ChiakiSession *session);

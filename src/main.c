@@ -141,7 +141,23 @@ static void session_event_cb(ChiakiEvent *event, void *user)
         chiaki_session_set_login_pin(&g_session,
             (const uint8_t *)"0000", 4);
         break;
+    // DualSense effects: passed to the controller by input.c.
     case CHIAKI_EVENT_RUMBLE:
+        input_ds_rumble(g_input_ctx, event->rumble.left, event->rumble.right);
+        break;
+    case CHIAKI_EVENT_TRIGGER_EFFECTS:
+        input_ds_trigger_effects(g_input_ctx,
+                                 event->trigger_effects.type_left,  event->trigger_effects.left,
+                                 event->trigger_effects.type_right, event->trigger_effects.right);
+        break;
+    case CHIAKI_EVENT_HAPTIC_INTENSITY:
+        input_ds_haptic_intensity(g_input_ctx, event->intensity);
+        break;
+    case CHIAKI_EVENT_TRIGGER_INTENSITY:
+        input_ds_trigger_intensity(g_input_ctx, event->intensity);
+        break;
+    case CHIAKI_EVENT_LED_COLOR:
+        input_ds_led(g_input_ctx, event->led_state);
         break;
     case CHIAKI_EVENT_QUIT:
         // Log the reason so we can diagnose what triggered the disconnect.
@@ -168,6 +184,11 @@ static void session_event_cb(ChiakiEvent *event, void *user)
     default:
         break;
     }
+}
+
+static void haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user)
+{
+    input_ds_haptics_frame((InputContext *)user, buf, buf_size);
 }
 
 // ── Signal handler ────────────────────────────────────────────────────────────
@@ -1392,7 +1413,7 @@ int main(int argc, char *argv[])
 
     if (ui_result != UI_RESULT_CONNECT)
     {
-        app_log("[APP] Launcher dismissed\n");
+        app_log_always("[APP] Launcher dismissed - exiting\n");
         goto cleanup_sdl;
     }
 
@@ -1573,6 +1594,12 @@ int main(int argc, char *argv[])
                 goto back_to_launcher;
         }
 
+        // Tell the PS5 it's a DualSense (so it sends haptics and trigger
+        // effects) only when we can drive one; other pads stay a DualShock 4.
+        info.enable_dualsense = input_dualsense_connected(input_ctx);
+        app_log_always("[APP] Controller type for the PS5: %s\n",
+                       info.enable_dualsense ? "DualSense" : "DualShock 4");
+        input_ds_reset(input_ctx);
         ChiakiErrorCode err = chiaki_session_init(&g_session, &info, &chiaki_log);
         if (err != CHIAKI_ERR_SUCCESS)
         {
@@ -1598,6 +1625,13 @@ int main(int argc, char *argv[])
 
         ChiakiAudioSink audio_sink = audio_make_sink(audio_ctx);
         chiaki_session_set_audio_sink(&g_session, &audio_sink);
+        if (info.enable_dualsense) {
+            ChiakiAudioSink haptics_sink;
+            memset(&haptics_sink, 0, sizeof(haptics_sink));
+            haptics_sink.user = input_ctx;
+            haptics_sink.frame_cb = haptics_frame_cb;
+            chiaki_session_set_haptics_sink(&g_session, &haptics_sink);
+        }
         app_log("[APP] Audio sink registered: header_cb=%p frame_cb=%p user=%p\n",
                 (void *)audio_sink.header_cb,
                 (void *)audio_sink.frame_cb,
@@ -1791,6 +1825,7 @@ int main(int argc, char *argv[])
         chiaki_session_stop(&g_session);
         chiaki_session_join(&g_session);
         chiaki_session_fini(&g_session);
+        input_ds_reset(input_ctx);   // loosen triggers, stop rumble
 
         // ── Reconnect decision ────────────────────────────────────────────────
         // The player chose to leave the stream: straight to the main menu.
@@ -1844,8 +1879,10 @@ int main(int argc, char *argv[])
         SDL_RenderClear(g_renderer);
         SDL_RenderPresent(g_renderer);
 
-        if (ui_result != UI_RESULT_CONNECT || g_should_exit)
+        if (ui_result != UI_RESULT_CONNECT || g_should_exit) {
+            app_log_always("[APP] Main screen closed - exiting\n");
             break;
+        }
 
         // Settings may have changed on the main screen: reopen the video
         // decoder for the new resolution/codec and rebuild connect info.

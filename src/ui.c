@@ -1424,7 +1424,15 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
     if (ui_valid_ipv4(ip) && ui_has_keys(cfg))
         focus = 14;
 
-    SDL_StartTextInput();
+    /* No system text input: on webOS it pops up the on-screen keyboard
+     * (and doubles every remote digit).  The IP is typed on our own keypad
+     * or with the remote's number keys, which arrive as key presses. */
+    SDL_StopTextInput();
+
+    /* Back on the main screen asks for a second press before closing the
+     * app, so a stray Back (closing a keyboard, leaving a stream) doesn't. */
+    bool     exit_armed = false;
+    uint32_t exit_armed_at = 0;
 
     while (1) {
         /* Build lightweight debug status string */
@@ -1448,11 +1456,22 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
             if (ev.type == SDL_KEYDOWN) {
                 SDL_Keycode sym = ev.key.keysym.sym;
 
-                /* Back key: close keypad if open, otherwise exit launcher */
+                /* Back key: close keypad if open, otherwise exit launcher
+                 * on a second press within 3 s. */
                 if (sym == SDLK_AC_HOME) return UI_RESULT_QUIT;
                 if (sym == SDLK_ESCAPE || sym == WEBOS_KEY_BACK || sym == WEBOS_KEY_RED) {
+                    if (ev.key.repeat) continue;
                     if (editing) { editing = false; focus = 0; continue; }
-                    return UI_RESULT_QUIT;
+                    if (exit_armed && SDL_GetTicks() - exit_armed_at < 3000)
+                        return UI_RESULT_QUIT;
+                    exit_armed = true;
+                    exit_armed_at = SDL_GetTicks();
+                    snprintf(msg, sizeof(msg), "Press Back again to exit.");
+                    continue;
+                }
+                if (exit_armed) {
+                    exit_armed = false;
+                    if (strcmp(msg, "Press Back again to exit.") == 0) msg[0] = '\0';
                 }
 
                 /* Navigation */
@@ -1613,8 +1632,11 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
             } else if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
                 if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_B ||
                     ev.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE) {
-                    if (editing) { editing = false; focus = 0; continue; }
-                    return UI_RESULT_QUIT;
+                    /* Same as the Back key above. */
+                    SDL_Event back; memset(&back, 0, sizeof(back));
+                    back.type = SDL_KEYDOWN; back.key.keysym.sym = SDLK_ESCAPE;
+                    SDL_PushEvent(&back);
+                    continue;
                 }
                 SDL_Keycode fake_sym = 0;
                 if      (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP)    fake_sym = SDLK_UP;
