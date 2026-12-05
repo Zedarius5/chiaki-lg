@@ -218,6 +218,11 @@ static void do_wakeup(AppConfig *cfg, ChiakiLog *log)
 
 
 // ── SSL / CA certificate setup ───────────────────────────────────────────────
+// CA bundle found at startup.  libcurl does NOT read CURL_CA_BUNDLE from the
+// environment (only the curl command-line tool does), so each PSN request
+// passes this path explicitly via CURLOPT_CAINFO.
+static const char *g_ca_bundle = NULL;
+
 static void setup_ssl_ca_bundle(void)
 {
     static const char *ca_paths[] = {
@@ -230,6 +235,7 @@ static void setup_ssl_ca_bundle(void)
     };
     const char *existing = getenv("CURL_CA_BUNDLE");
     if (existing && existing[0] && access(existing, R_OK) == 0) {
+        g_ca_bundle = existing;
         app_log_always("[SSL] Using CURL_CA_BUNDLE=%s (preset)\n", existing);
         return;
     }
@@ -237,11 +243,13 @@ static void setup_ssl_ca_bundle(void)
         if (access(ca_paths[i], R_OK) == 0) {
             setenv("CURL_CA_BUNDLE", ca_paths[i], 1);
             setenv("SSL_CERT_FILE",  ca_paths[i], 1);
+            g_ca_bundle = ca_paths[i];
             app_log_always("[SSL] Found CA bundle: %s\n", ca_paths[i]);
             return;
         }
     }
-    app_log_always("[SSL] WARNING: No CA bundle found\n");
+    app_log_always("[SSL] WARNING: No CA bundle found - PSN cloud wakeup will be "
+                   "refused (certificates can't be checked); local wakeup still works\n");
 }
 
 // ── PSN cloud wakeup (direct HTTP — no chiaki holepunch library) ─────────────
@@ -305,8 +313,14 @@ static void psn_curl_common(CURL *curl, CurlBuf *resp)
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA,     resp);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT,       15L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    // Always verify Sony's certificate.  These requests carry the PSN refresh
+    // token; with verification off, anyone on the network could pose as Sony
+    // and capture it.  If no CA bundle was found the request simply fails
+    // and we fall back to local (UDP) wakeup.
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    if (g_ca_bundle)
+        curl_easy_setopt(curl, CURLOPT_CAINFO, g_ca_bundle);
 }
 
 // ── Token refresh ────────────────────────────────────────────────────────────
@@ -405,8 +419,7 @@ static char *psn_list_devices(const char *access_token)
         free(resp.buf);
         return NULL;
     }
-    app_log_always("[PSN] list_devices HTTP %ld (%zu bytes): %.1024s\n",
-            http_code, resp.len, resp.buf ? resp.buf : "");
+    app_log_always("[PSN] list_devices HTTP %ld (%zu bytes)\n", http_code, resp.len);
 
     if (http_code != 200 || !resp.buf) {
         free(resp.buf);
@@ -579,7 +592,6 @@ static char *psn_create_session(const char *access_token, const char *account_id
         "}]}]}",
         push_uuid);
 
-    app_log_always("[PSN] Session create body: %s\n", body);
 
     CurlBuf resp = {0};
     curl_easy_setopt(curl, CURLOPT_URL, PSN_SESSION_URL);
@@ -599,8 +611,7 @@ static char *psn_create_session(const char *access_token, const char *account_id
         free(resp.buf);
         return NULL;
     }
-    app_log_always("[PSN] Session create HTTP %ld (%zu bytes): %.1024s\n",
-            http_code, resp.len, resp.buf ? resp.buf : "");
+    app_log_always("[PSN] Session create HTTP %ld (%zu bytes)\n", http_code, resp.len);
 
     if (http_code < 200 || http_code >= 300 || !resp.buf) {
         free(resp.buf);
@@ -684,7 +695,6 @@ static bool psn_start_session(const char *access_token,
         curl_easy_cleanup(curl);
         return false;
     }
-    app_log_always("[PSN] data1=%s data2=%s\n", data1_b64, data2_b64);
 
     char initial_params[1024];
     snprintf(initial_params, sizeof(initial_params),
@@ -712,7 +722,6 @@ static bool psn_start_session(const char *access_token,
             "}",
             duid, initial_params);
 
-    app_log_always("[PSN] Session command body: %s\n", body);
 
     CurlBuf resp = {0};
     curl_easy_setopt(curl, CURLOPT_URL, url);
