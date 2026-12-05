@@ -20,6 +20,10 @@ void input_set_session(InputContext *ctx, ChiakiSession *session);
 // Enter and Escape so menus work with the controller.
 unsigned input_button_presses(InputContext *ctx);
 
+// True (once) after the player held L1+R1+L3+R3 during a stream, meaning
+// "end the stream and go back to the main menu".
+bool input_take_menu_request(InputContext *ctx);
+
 // Handle SDL keyboard events from the TV remote only.
 // Gamepad buttons/axes are handled internally via direct evdev + EVIOCGRAB.
 void input_handle_event(SDL_Event *ev, InputContext *ctx, ChiakiSession *session);

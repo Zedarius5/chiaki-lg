@@ -1098,7 +1098,7 @@ void ui_render_message(SDL_Renderer *r, const char *title, const char *detail)
     }
 
     set_color(r, COL_TEXT_FAINT);
-    draw_text_centered(r, cx, sh - 90, "Press any button to close", 2);
+    draw_text_centered(r, cx, sh - 90, "Press any button to continue", 2);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════

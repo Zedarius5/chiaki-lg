@@ -16,6 +16,7 @@
 #include <time.h>
 #include <linux/input.h>
 #include <linux/hidraw.h>
+#include <sys/inotify.h>
 
 // ── Fallback defines for old kernel headers (pre-3.16 webOS sysroot) ──────────
 // These gamepad layout aliases were added in Linux 3.16.
@@ -118,7 +119,7 @@ typedef struct {
 } GamepadDev;
 
 #define SONY_VENDOR_ID  0x054c
-#define RESCAN_MS       2000   // look for newly connected controllers this often
+#define RESCAN_MS       5000   // fallback poll, only used without inotify
 #define MAX_SEEN        32     // devices already reported in the log
 
 struct InputContext {
@@ -134,6 +135,10 @@ struct InputContext {
     int           num_seen;
     struct timespec last_scan;
 
+    // Notified when /dev/input gains a device (or its permissions change),
+    // so we only rescan when something actually connects.  -1 = unavailable.
+    int           inotify_fd;
+
     pthread_t     reader_thread;
     volatile bool running;
 
@@ -143,7 +148,14 @@ struct InputContext {
     // presses) and a running count of presses, read by input_button_presses().
     uint32_t      prev_buttons;
     volatile unsigned press_count;
+
+    // Set when L1+R1+L3+R3 are held together during a stream.
+    volatile bool menu_request;
 };
+
+// Controller shortcut to leave the stream: unlikely in normal play.
+#define MENU_COMBO (CHIAKI_CONTROLLER_BUTTON_L1 | CHIAKI_CONTROLLER_BUTTON_R1 | \
+                    CHIAKI_CONTROLLER_BUTTON_L3 | CHIAKI_CONTROLLER_BUTTON_R3)
 
 // ── Normalize evdev ABS value → int16 ─────────────────────────────────────────
 static int16_t normalize_axis(int val, int min, int max)
@@ -416,6 +428,11 @@ static void deliver_state(InputContext *ctx, ChiakiControllerState *snap)
     if (session)
         chiaki_session_set_controller_state(session, snap);
 
+    if (session &&
+        (snap->buttons & MENU_COMBO) == MENU_COMBO &&
+        (ctx->prev_buttons & MENU_COMBO) != MENU_COMBO)
+        ctx->menu_request = true;
+
     uint32_t pressed = snap->buttons & ~ctx->prev_buttons;
     ctx->prev_buttons = snap->buttons;
     if (!pressed)
@@ -438,12 +455,19 @@ static void *evdev_reader(void *arg)
     InputContext *ctx = (InputContext *)arg;
 
     while (ctx->running) {
-        if (ms_elapsed(&ctx->last_scan) >= RESCAN_MS)
+        // Without inotify, fall back to polling for new controllers.  Scanning
+        // opens every input device, so it's never done on a timer when
+        // inotify works — a slow device would stall controller input.
+        if (ctx->inotify_fd < 0 && ms_elapsed(&ctx->last_scan) >= RESCAN_MS)
             scan_gamepads(ctx);
 
         fd_set rfds;
         FD_ZERO(&rfds);
         int maxfd = -1;
+        if (ctx->inotify_fd >= 0) {
+            FD_SET(ctx->inotify_fd, &rfds);
+            maxfd = ctx->inotify_fd;
+        }
 
         for (int i = 0; i < ctx->num_pads; i++) {
             if (ctx->pads[i].fd >= 0) {
@@ -453,7 +477,7 @@ static void *evdev_reader(void *arg)
             }
         }
 
-        if (maxfd < 0) { usleep(50000); continue; }
+        if (maxfd < 0) { usleep(50000); continue; }   // no inotify and no pads
 
         struct timeval tv = { .tv_sec = 0, .tv_usec = 20000 }; // 20ms for chord responsiveness
         int sel = select(maxfd + 1, &rfds, NULL, NULL, &tv);
@@ -472,16 +496,28 @@ static void *evdev_reader(void *arg)
 
         if (sel <= 0) continue;
 
+        if (ctx->inotify_fd >= 0 && FD_ISSET(ctx->inotify_fd, &rfds)) {
+            char buf[4096];
+            while (read(ctx->inotify_fd, buf, sizeof(buf)) > 0)
+                ;   // contents don't matter; something in /dev/input changed
+            usleep(100000);   // let udev finish setting the node up
+            scan_gamepads(ctx);
+        }
+
         for (int i = 0; i < ctx->num_pads; i++) {
             if (ctx->pads[i].fd < 0) continue;
             if (!FD_ISSET(ctx->pads[i].fd, &rfds)) continue;
 
-            // Drain everything the controller has queued, applying it to the
-            // shared state, and send ONE complete update per hardware report
-            // (EV_SYN/SYN_REPORT).  Previously only one event was read per
-            // wakeup and each axis change was sent on its own, so the PS5
-            // briefly saw half-updated stick positions.
-            bool dirty = false;
+            // Drain everything the controller has queued (previously only one
+            // event was read per wakeup) and send the state after EVERY change.
+            //
+            // Sending once per hardware report instead looked tidier but made
+            // sticks feel stuck: chiaki sends stick positions as unconfirmed
+            // packets and only refreshes them every 200 ms, so if the single
+            // "stick released" packet was lost on Wi-Fi, the PS5 kept the old
+            // position.  One update per axis gives natural redundancy (the
+            // same behaviour as chiaki-ng on desktop, where SDL reports each
+            // axis separately).
             bool disconnected = false;
             struct input_event evs[64];
             for (;;) {
@@ -497,25 +533,18 @@ static void *evdev_reader(void *arg)
                 for (int e = 0; e < count; e++) {
                     struct input_event *ev = &evs[e];
 
-                    if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
-                        if (dirty) {
-                            pthread_mutex_lock(&ctx->state_mutex);
-                            ChiakiControllerState snap = ctx->state;
-                            pthread_mutex_unlock(&ctx->state_mutex);
-                            deliver_state(ctx, &snap);
-                            dirty = false;
-                        }
-                        continue;
-                    }
-
+                    bool changed = false;
                     pthread_mutex_lock(&ctx->state_mutex);
                     if (ev->type == EV_KEY)
-                        dirty |= apply_key_event(&ctx->state, &ctx->pads[i], ev->code, ev->value);
+                        changed = apply_key_event(&ctx->state, &ctx->pads[i], ev->code, ev->value);
                     else if (ev->type == EV_ABS) {
                         apply_abs_event(&ctx->state, &ctx->pads[i], ev->code, ev->value);
-                        dirty = true;
+                        changed = true;
                     }
+                    ChiakiControllerState snap = ctx->state;
                     pthread_mutex_unlock(&ctx->state_mutex);
+                    if (changed)
+                        deliver_state(ctx, &snap);
 
                     // Deferred tap release (Select/Start chord logic): the
                     // press must reach the PS5 before the release, so send
@@ -529,19 +558,10 @@ static void *evdev_reader(void *arg)
                         pthread_mutex_unlock(&ctx->state_mutex);
                         deliver_state(ctx, &pressed_snap);
                         deliver_state(ctx, &released_snap);
-                        dirty = false;
                     }
                 }
                 if (n < (ssize_t)sizeof(evs))
                     break;   // queue drained
-            }
-
-            // A report cut off mid-way still gets delivered.
-            if (dirty && !disconnected) {
-                pthread_mutex_lock(&ctx->state_mutex);
-                ChiakiControllerState snap = ctx->state;
-                pthread_mutex_unlock(&ctx->state_mutex);
-                deliver_state(ctx, &snap);
             }
 
             if (disconnected) {
@@ -796,14 +816,23 @@ InputContext *input_init(void)
     for (int i = 0; i < MAX_GAMEPADS; i++)
         ctx->pads[i].fd = -1;
 
+    ctx->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ctx->inotify_fd >= 0 &&
+        inotify_add_watch(ctx->inotify_fd, "/dev/input", IN_CREATE | IN_ATTRIB) < 0) {
+        close(ctx->inotify_fd);
+        ctx->inotify_fd = -1;
+    }
+    app_log_always("[INPUT] New-controller detection: %s\n",
+                   ctx->inotify_fd >= 0 ? "on connect (inotify)"
+                                        : "polling every 5 s (inotify unavailable)");
+
     scan_gamepads(ctx);
     log_hidraw_access();
     bool any = false;
     for (int i = 0; i < ctx->num_pads; i++)
         if (ctx->pads[i].fd >= 0) any = true;
     if (!any)
-        app_log_always("[INPUT] No gamepad found yet - will keep looking every %d s\n",
-                       RESCAN_MS / 1000);
+        app_log_always("[INPUT] No gamepad found yet - will pick it up when it connects\n");
 
     pthread_create(&ctx->reader_thread, NULL, evdev_reader, ctx);
     return ctx;
@@ -819,6 +848,14 @@ unsigned input_button_presses(InputContext *ctx)
     return ctx ? ctx->press_count : 0;
 }
 
+bool input_take_menu_request(InputContext *ctx)
+{
+    if (!ctx || !ctx->menu_request)
+        return false;
+    ctx->menu_request = false;
+    return true;
+}
+
 void input_fini(InputContext *ctx)
 {
     if (!ctx) return;
@@ -830,6 +867,8 @@ void input_fini(InputContext *ctx)
             close(ctx->pads[i].fd);
         }
     }
+    if (ctx->inotify_fd >= 0)
+        close(ctx->inotify_fd);
     pthread_mutex_destroy(&ctx->state_mutex);
     free(ctx);
 }

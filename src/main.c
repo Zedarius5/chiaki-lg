@@ -52,6 +52,7 @@ static volatile bool g_should_exit   = false;
 static volatile bool g_session_ended = false;
 static volatile ChiakiQuitReason g_quit_reason = CHIAKI_QUIT_REASON_NONE;
 static volatile bool g_ps5_sleeping  = false;  // PS5 initiated Rest Mode
+static volatile bool g_back_to_menu  = false;  // leave the stream, show the main menu
 
 static ChiakiSession  g_session;
 static SDL_Window    *g_window   = NULL;
@@ -1007,29 +1008,38 @@ static void quit_reason_message(ChiakiQuitReason reason,
     }
 }
 
-// Back / Escape on the remote, or Home (arrives as SDL_QUIT).
-static bool is_cancel_event(const SDL_Event *ev)
+// Home (arrives as SDL_QUIT) closes the app.  Back / Escape on the remote —
+// or Circle on the controller, which input.c turns into Escape outside a
+// stream — goes back to the main menu.  Sets the matching flag; returns
+// true if the event was either.
+static bool handle_cancel_event(const SDL_Event *ev)
 {
-    if (ev->type == SDL_QUIT)
+    if (ev->type == SDL_QUIT) {
+        app_log_always("[APP] Home pressed - closing the app\n");
+        g_should_exit = true;
         return true;
-    return ev->type == SDL_KEYDOWN &&
-           (ev->key.keysym.sym == (SDL_Keycode)1073742094 ||   // WEBOS_KEY_BACK
-            ev->key.keysym.sym == SDLK_ESCAPE);
+    }
+    if (ev->type == SDL_KEYDOWN &&
+        (ev->key.keysym.sym == (SDL_Keycode)1073742094 ||   // WEBOS_KEY_BACK
+         ev->key.keysym.sym == SDLK_ESCAPE)) {
+        app_log_always("[APP] Back pressed - returning to the main menu\n");
+        g_back_to_menu = true;
+        return true;
+    }
+    return false;
 }
 
 // Keep the loading screen animated for `ms` while still listening for
-// Back/Home.  Returns false (and sets g_should_exit) if the user cancelled.
+// Back/Home.  Returns false if the user cancelled (g_should_exit or
+// g_back_to_menu says which).
 static bool wait_cancellable(Uint32 ms, const char *text)
 {
     Uint32 end = SDL_GetTicks() + ms;
     SDL_Event ev;
     while (SDL_GetTicks() < end) {
         while (SDL_PollEvent(&ev)) {
-            if (is_cancel_event(&ev)) {
-                app_log_always("[APP] Cancelled by user\n");
-                g_should_exit = true;
+            if (handle_cancel_event(&ev))
                 return false;
-            }
         }
         ui_render_loading(g_renderer, text);
         SDL_RenderPresent(g_renderer);
@@ -1357,6 +1367,14 @@ int main(int argc, char *argv[])
     ChiakiLog chiaki_log;
     chiaki_log_init(&chiaki_log, cfg.log_level, log_cb, NULL);
 
+    // ── Gamepad input ─────────────────────────────────────────────────────
+    // Started before the launcher so the controller can drive the menus
+    // from the start.  The app takes exclusive control of the controller, so
+    // webOS can't do it for us; input.c turns the D-pad / Cross / Circle into
+    // arrow / Enter / Escape keys whenever no stream is running.
+    InputContext *input_ctx = input_init();
+    g_input_ctx = input_ctx;
+
     // ── Launcher UI (shown on every launch) ───────────────────────────────
 
     app_log("[APP] Showing launcher UI\n");
@@ -1455,9 +1473,6 @@ int main(int argc, char *argv[])
     }
     app_log("[APP] audio_init OK\n");
 
-    InputContext *input_ctx = input_init();
-
-    g_input_ctx = input_ctx;
 
     // ── Build connect info (reused across reconnects) ─────────────────────────
     ChiakiConnectInfo info;
@@ -1479,6 +1494,7 @@ int main(int argc, char *argv[])
         g_session_ended = false;
         g_quit_reason   = CHIAKI_QUIT_REASON_NONE;
         g_ps5_sleeping  = false;
+        g_back_to_menu  = false;
         g_have_video_frame = false;
 
         // Reset per-session stats counters
@@ -1525,11 +1541,11 @@ int main(int argc, char *argv[])
                 bool ps5_ready = false;
                 SDL_Event ev;
 
-                while (!g_should_exit && SDL_GetTicks() < deadline)
+                while (!g_should_exit && !g_back_to_menu && SDL_GetTicks() < deadline)
                 {
                     while (SDL_PollEvent(&ev))
-                        if (is_cancel_event(&ev)) { g_should_exit = true; break; }
-                    if (g_should_exit) break;
+                        if (handle_cancel_event(&ev)) break;
+                    if (g_should_exit || g_back_to_menu) break;
 
                     ui_render_loading(g_renderer, "Waking console");
                     SDL_RenderPresent(g_renderer);
@@ -1548,11 +1564,13 @@ int main(int argc, char *argv[])
                     }
                     SDL_Delay(500);
                 }
-                if (!ps5_ready && !g_should_exit)
+                if (!ps5_ready && !g_should_exit && !g_back_to_menu)
                     app_log_always("[WAKEUP] Deadline reached - attempting connection anyway\n");
             }
             if (g_should_exit)
                 break;
+            if (g_back_to_menu)
+                goto back_to_launcher;
         }
 
         ChiakiErrorCode err = chiaki_session_init(&g_session, &info, &chiaki_log);
@@ -1566,8 +1584,10 @@ int main(int argc, char *argv[])
                     "Check that it is on and on the same network as the TV.");
                 goto back_to_launcher;
             }
-            if (!wait_cancellable(5000, "Retrying"))
-                break;
+            if (!wait_cancellable(5000, "Retrying")) {
+                if (g_should_exit) break;
+                goto back_to_launcher;
+            }
             continue;
         }
 
@@ -1595,8 +1615,10 @@ int main(int argc, char *argv[])
                     "Check that it is on and on the same network as the TV.");
                 goto back_to_launcher;
             }
-            if (!wait_cancellable(5000, "Retrying"))
-                break;
+            if (!wait_cancellable(5000, "Retrying")) {
+                if (g_should_exit) break;
+                goto back_to_launcher;
+            }
             continue;
         }
 
@@ -1615,6 +1637,15 @@ int main(int argc, char *argv[])
 
         while (!g_session_ended && !g_should_exit)
         {
+            // Controller shortcut: L1+R1+L3+R3 → end stream, main menu.
+            if (input_take_menu_request(input_ctx))
+            {
+                app_log_always("[APP] L1+R1+L3+R3 - ending stream, back to the main menu\n");
+                g_back_to_menu  = true;
+                g_session_ended = true;
+                break;
+            }
+
             while (SDL_PollEvent(&ev))
             {
                 if (ev.type == SDL_QUIT)
@@ -1626,15 +1657,16 @@ int main(int argc, char *argv[])
                     g_session_ended = true;
                     break;
                 }
-                // TV remote Back button → exit the app (not forwarded to PS5).
-                // All gamepad buttons are handled in input.c's evdev reader thread
-                // via EVIOCGRAB — the system never sees them.
+                // TV remote Back button → end the stream and show the main
+                // menu (not forwarded to the PS5).  All gamepad buttons are
+                // handled in input.c's evdev reader thread via EVIOCGRAB — the
+                // system never sees them.
                 if (ev.type == SDL_KEYDOWN &&
                     (ev.key.keysym.sym == (SDL_Keycode)1073742094 ||  // WEBOS_KEY_BACK
                      ev.key.keysym.sym == SDLK_ESCAPE))
                 {
-                    app_log("[APP] Remote Back/Escape — exiting\n");
-                    g_should_exit   = true;
+                    app_log_always("[APP] Remote Back - ending stream, back to the main menu\n");
+                    g_back_to_menu  = true;
                     g_session_ended = true;
                     break;
                 }
@@ -1733,7 +1765,7 @@ int main(int argc, char *argv[])
                         float opacity = 1.0f;
                         if (elapsed > hint_duration_ms - fade_ms)
                             opacity = (float)(hint_duration_ms - elapsed) / (float)fade_ms;
-                        ui_render_hint(g_renderer, "Press UP on remote for stream stats", opacity);
+                        ui_render_hint(g_renderer, "UP: stream stats   Back or L1+R1+L3+R3: main menu", opacity);
                     }
                 }
 
@@ -1761,6 +1793,10 @@ int main(int argc, char *argv[])
         chiaki_session_fini(&g_session);
 
         // ── Reconnect decision ────────────────────────────────────────────────
+        // The player chose to leave the stream: straight to the main menu.
+        if (!g_should_exit && g_back_to_menu)
+            goto back_to_launcher;
+
         // User quit, deliberate stop, or PS5 went to Rest Mode: just leave.
         if (g_should_exit || g_ps5_sleeping ||
             g_quit_reason == CHIAKI_QUIT_REASON_STOPPED)
@@ -1785,14 +1821,19 @@ int main(int argc, char *argv[])
         app_log_always("[APP] Session ended (%s) - retrying in 4s (failed attempts: %d/%d)\n",
                        chiaki_quit_reason_string(g_quit_reason),
                        failed_attempts, MAX_FAILED_ATTEMPTS);
-        if (!wait_cancellable(4000, "Reconnecting"))
-            break;
+        if (!wait_cancellable(4000, "Reconnecting")) {
+            if (g_should_exit) break;
+            goto back_to_launcher;
+        }
         continue;
 
     back_to_launcher:
         // After a connection error, show the main screen again (instead of
         // closing the app) so the user can change settings or just retry.
         app_log_always("[APP] Returning to the main screen\n");
+        g_back_to_menu = false;
+        (void)input_take_menu_request(input_ctx);   // drop a stale shortcut
+        SDL_FlushEvents(SDL_KEYDOWN, SDL_KEYUP);
         SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
         SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);  // opaque for UI
         SDL_RenderClear(g_renderer);
@@ -1824,13 +1865,14 @@ int main(int argc, char *argv[])
     }
 
 cleanup_session_ctx:
-    input_fini(input_ctx);
     audio_fini(audio_ctx);
     video_fini(video_ctx);
     SS4S_PlayerClose(ss4s_player);
     SS4S_Quit();
 
 cleanup_sdl:
+    input_fini(input_ctx);
+    g_input_ctx = NULL;
     SDL_DestroyRenderer(g_renderer);
     SDL_DestroyWindow(g_window);
     SDL_Quit();
