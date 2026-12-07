@@ -14,6 +14,8 @@ typedef struct {
     char ip[64];
     char name[64];       // e.g. "Zedstation 5"
     int  others;         // other PlayStations that answered
+    bool by_mac;         // matched the registered console's MAC (otherwise
+                         // just the first PS5 that answered)
 } PsFound;
 
 typedef struct PsDiscovery PsDiscovery;

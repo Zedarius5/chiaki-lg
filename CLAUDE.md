@@ -43,13 +43,20 @@ SHA256SUMS). Pushing a `v*` tag also publishes a GitHub Release.
 - `build-webos.sh` falls back to GitHub when miniupnp.tuxfamily.org is down.
 - A build takes about 3 minutes with a warm cache and about 4 minutes cold.
 
-**Local install from the Mac (the reason for switching to Claude Code):**
-install ares-cli (`npm i -g @webos-tools/cli`), run `ares-setup-device` with
-the TV at `192.168.2.140`, then
-`ares-install --device <name> org.homebrew.chiaki_*.ipk`. Read the log with
-`ares-shell --device <name> -- "grep INPUT /tmp/chiaki.log"`.
-Danny should back up `config.json` before reinstalling, because webOS may
-clear the app folder.
+**Local install from the Mac:** the ares device `lgtv`
+(`prisoner@192.168.2.140:9922`) is set up. Download the CI artifact with
+`gh run download <id> --name chiaki-lg-ipk --dir build-artifacts`, check it
+against `SHA256SUMS.txt`, then `ares-install --device lgtv <ipk>`. The config
+has survived every install so far; a backup is in `tv-backup/` (local only,
+holds keys, excluded via `.git/info/exclude`).
+
+`ares-shell` and `ares-pull` do NOT work with the TV profile. Read logs over
+ssh instead: `ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa
+-p 9922 prisoner@192.168.2.140 "grep CONNECT /tmp/chiaki.log"` with key
+`~/.ssh/lgtv_webos`. The key has a passphrase: Danny runs
+`ssh-add -t 8h ~/.ssh/lgtv_webos` himself, then BatchMode ssh works.
+The prisoner jail can't see the controller's hidraw node, so DualSense
+probing has to happen inside the app.
 
 ## What has been changed on `connection-fixes` (oldest first)
 
@@ -87,82 +94,40 @@ clear the app folder.
    decoder is reopened and the connect info rebuilt, so settings changes take
    effect. Outside a stream the gamepad drives the menus (D-pad = arrows,
    Cross = Enter, Circle = Escape) via `SDL_PushEvent` from the input thread.
-8. **Latest commit, `02cff3f`, NOT tested on the TV yet:**
-   - **Sticky sticks fix:** the change in step 6 also sent only one state per
-     SYN_REPORT, and Danny then saw the stick "stay held" after release.
-     The likely cause: chiaki's feedback sender sends stick state as
-     unconfirmed packets and only resends every 200 ms
-     (`FEEDBACK_STATE_TIMEOUT_MAX_MS`), so losing the single "released"
-     packet leaves the PS5 steering. The fix goes back to sending after
-     every event, keeping the drain.
-   - Controller rescans now happen on inotify events for `/dev/input`, not
-     every 2 s on the input thread, which could stall input.
-   - `input_init()` moved before the first launcher, so the controller works
-     in the menus from launch.
-   - Remote Back, or **L1+R1+L3+R3**, during a stream ends it and returns to
-     the main menu without putting the PS5 to sleep. Home closes the app.
+8. `02cff3f`: sticky-sticks fix, inotify rescans, controller in menus from
+   launch, Back / L1+R1+L3+R3 return to the menu. **Confirmed on the TV.**
+9. webOS Back key: the app sets `SDL_WEBOS_ACCESS_POLICY_KEYS_BACK` before
+   `SDL_Init` (otherwise webOS closes the app), and Back arrives as scancode
+   482 (`ui_is_back_key()` in `ui.h`). Exit from the main screen needs a
+   second Back press. The keyboard pop-up came from `SDL_StartTextInput`.
+   **Confirmed working.**
+10. DualSense rumble / adaptive triggers (`src/dualsense.c`, DualSense
+    section of `src/input.c`): BT output report 0x31, writer thread,
+    feature reads 0x20 + 0x05 to switch the pad to full reports, input then
+    parsed from hidraw. **Behind the "DualSense Effects (beta)" setting, off
+    by default**, because on the TV it froze controls/video once rumble
+    started. `f756c7d` contains it (no blocking in the haptics callback, no
+    syscalls under the mutex, rumble at most every 60 ms and only on change)
+    but is NOT confirmed. Next: get a log with the setting on
+    (`grep DS /tmp/chiaki.log`; the stats line has writes, slowest write
+    and dropped haptics frames). Suspect: Bluetooth traffic starving the
+    TV's shared Wi-Fi/BT radio.
+11. `f756c7d`, **connection checklist** (NOT tested on the TV yet):
+    `src/discover.c` finds the console by MAC (chiaki discovery service,
+    broadcast on every interface) and saves a new IP to config.json. The
+    connect screen is now a checklist (`ui_render_steps`): Find, Wake,
+    Remote Play ready, Log in, Receive video, each with a real status. Every
+    change is logged as `[CONNECT]`.
 
-**First thing to do:** check that `02cff3f` built (GitHub Actions), install it,
-and have Danny confirm three things: sticks no longer stick, the controller
-works in the menus from launch, and Back / L1+R1+L3+R3 return to the menu.
+**First thing to do:** install `f756c7d`, check the checklist against a
+wrong saved IP and a sleeping PS5, then retest DualSense effects with the
+setting on and read the `[DS]` lines.
 
-## Next feature: adaptive triggers and rumble (planned, not started)
-
-Why the triggers don't work now: `ChiakiConnectInfo.enable_dualsense` is
-never set, so the PS5 thinks the pad is a DS4 and sends no trigger effects.
-`CHIAKI_EVENT_RUMBLE` is also ignored in `session_event_cb`.
-
-Plan:
-- Set `info.enable_dualsense = true` when a DualSense hidraw device is
-  present. Leave it off for Xbox pads.
-- Handle these events (copy chiaki-ng `gui/src/streamsession.cpp` around the
-  `CHIAKI_EVENT_HAPTIC_INTENSITY` case):
-  - `TRIGGER_EFFECTS`: `type_left/right` plus 10 bytes each. Ignore while
-    trigger intensity is Off.
-  - `TRIGGER_INTENSITY`: Off → -1, Strong → 0x00, Medium → 0x60, Weak → 0x90.
-  - `HAPTIC_INTENSITY`: rumble multiplier 0 / 1.0 / 0.5 / 0.33.
-  - `RUMBLE`: left = low-frequency motor, right = high-frequency.
-  - `LED_COLOR` and `PLAYER_INDEX`: optional.
-  - Intensity byte = trigger_intensity | rumble_intensity. It goes in
-    effects-state byte 36, with valid_flag1 |= 0x40.
-- **Haptics:** `chiaki_session_set_haptics_sink`. Frames are stereo int16.
-  chiaki-ng's BT fallback averages abs(sample)*2 per channel, ignores values
-  under 100, and uses the result as 16-bit rumble. Rate-limit output reports
-  (for example ≥30 ms apart, only on change) so Bluetooth isn't flooded.
-- **Output report (Bluetooth), 78 bytes:**
-  - `[0]=0x31`, `[1]=seq<<4`, `[2]=0x10` (tag), then the 47-byte "common"
-    block, 24 reserved bytes, and a CRC32 (little-endian) in the last 4 bytes.
-  - The CRC is standard CRC32 over a seed byte `0xA2` followed by bytes 0..73.
-  - Common block offsets (same as SDL's `DS5EffectsState_t`, without the
-    report id):
-    - 0 valid_flag0 (0x01 rumble compat, 0x02 haptics select, 0x04 right
-      trigger, 0x08 left trigger)
-    - 1 valid_flag1
-    - 2 right motor, 3 left motor
-    - 10..20 right trigger effect (type + 10), 21..31 left trigger effect
-    - 38 valid_flag2 (0x04 = compatible vibration v2)
-    - 44..46 lightbar RGB
-  - To clear the triggers, send type 0x05 with zeros. Do this on stream end
-    and app exit.
-- **BIG CAVEAT:** writing a 0x31 report, or reading feature report 0x05,
-  switches the DualSense to "enhanced" Bluetooth reports. The kernel's
-  generic HID driver can't parse those, so **evdev input will go silent**.
-  Input then has to be read from hidraw as well:
-  - BT input report 0x31, payload from byte 2: x, y, rx, ry, z(L2), rz(R2),
-    seq, buttons[4]
-  - buttons[0] low nibble = hat (8 = neutral), bits 4–7 Square/Cross/Circle/Triangle
-  - buttons[1]: L1, R1, L2, R2, Create, Options, L3, R3
-  - buttons[2]: PS, Touchpad, Mute
-  - Then gyro/accel/touch, if wanted later.
-
-  Keep the evdev node grabbed (so webOS ignores it) but ignore its events
-  while the hidraw path is active. Put the hidraw fd into the existing
-  `select()` in `evdev_reader`. On disconnect, reset the triggers.
-- References:
-  - chiaki-ng `gui/src/controllermanager.cpp` (`SetTriggerEffects`,
-    `SetDualSenseRumble`, `DS5EffectsState_t`)
-  - Linux `drivers/hid/hid-playstation.c`
-  - SDL `src/joystick/hidapi/SDL_hidapi_ps5.c`
+DualSense protocol references: chiaki-ng `gui/src/controllermanager.cpp`,
+Linux `drivers/hid/hid-playstation.c`, SDL `SDL_hidapi_ps5.c`. Writing a
+0x31 report or reading feature 0x05 switches the pad to full reports that
+the TV's generic HID driver can't parse, so evdev goes quiet and input must
+come from hidraw.
 
 ## Other notes and known issues
 

@@ -52,6 +52,7 @@ static void hosts_cb(ChiakiDiscoveryHost *hosts, size_t count, void *user)
                                : chiaki_discovery_host_is_ps5(h);
         if (ours && !f.found) {
             f.found   = true;
+            f.by_mac  = d->want[0] != '\0';
             f.ready   = h->state == CHIAKI_DISCOVERY_HOST_STATE_READY;
             f.standby = h->state == CHIAKI_DISCOVERY_HOST_STATE_STANDBY;
             copy_str(f.ip, sizeof(f.ip), h->host_addr);

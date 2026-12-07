@@ -1275,17 +1275,29 @@ static void steps_show_failure(const char *advice)
     wait_any_key(draw_steps_footer, footer);
 }
 
-// The console turned up at a different address: use it from now on.
-static void adopt_host(AppConfig *cfg, ChiakiConnectInfo *info,
-                       const char *config_path, const char *ip)
+// Discovery answers are unauthenticated, so a new address is only used for
+// this attempt; it's saved once the PS5 there accepts our login (which needs
+// the registration key).  See connect_confirmed_host().
+static bool g_host_unsaved = false;
+
+static void adopt_host(AppConfig *cfg, ChiakiConnectInfo *info, const char *ip)
 {
     char *h = strdup(ip);
     if (!h) return;
     free(cfg->host);
     cfg->host  = h;
     info->host = cfg->host;
-    bool saved = ui_write_host(config_path, h);
-    app_log_always("[CONNECT] Using PS5 address %s (%s)\n", h,
+    g_host_unsaved = true;
+    app_log_always("[CONNECT] Trying PS5 address %s (saved once the login works)\n", h);
+}
+
+// Called once the PS5 accepted the login.
+static void connect_confirmed_host(const AppConfig *cfg, const char *config_path)
+{
+    if (!g_host_unsaved) return;
+    g_host_unsaved = false;
+    bool saved = ui_write_host(config_path, cfg->host);
+    app_log_always("[CONNECT] Login worked at %s - %s\n", cfg->host,
                    saved ? "saved to config.json" : "could NOT save config.json");
 }
 
@@ -1300,8 +1312,7 @@ static bool host_sockaddr(const char *host, struct sockaddr_in *sa)
 // Steps 1-3: find the console, wake it if needed, wait for Remote Play.
 // Returns 0 to go on with the session, -1 if the user cancelled, 1 if it
 // can't work (the failed step says why).
-static int connect_prepare(AppConfig *cfg, ChiakiConnectInfo *info,
-                           ChiakiLog *log, const char *config_path)
+static int connect_prepare(AppConfig *cfg, ChiakiConnectInfo *info, ChiakiLog *log)
 {
     // ── 1. Find ────────────────────────────────────────────────────────────
     step_set(STEP_FIND, UI_STEP_ACTIVE, "Searching the local network...");
@@ -1321,13 +1332,21 @@ static int connect_prepare(AppConfig *cfg, ChiakiConnectInfo *info,
     }
 
     bool have_host = cfg->host && cfg->host[0];
-    if (f.found) {
+    // Without a saved MAC, an answer could be any PS5 (or anything spoofing
+    // one): only use it when there is no saved address at all.
+    if (f.found && !f.by_mac && have_host && strcmp(cfg->host, f.ip) != 0) {
+        step_set(STEP_FIND, UI_STEP_WARN,
+                 "A PS5 answered at %s, but no MAC is saved - using saved %s",
+                 f.ip, cfg->host);
+        memset(&f, 0, sizeof(f));
+        f.others = 1;
+    } else if (f.found) {
         const char *state = f.ready ? "awake" : f.standby ? "in rest mode" : "state unknown";
         if (!have_host || strcmp(cfg->host, f.ip) != 0) {
             char old[64];
             snprintf(old, sizeof(old), "%s", have_host ? cfg->host : "none");
-            adopt_host(cfg, info, config_path, f.ip);
-            step_set(STEP_FIND, UI_STEP_DONE, "\"%s\" at %s, %s (was %s - updated)",
+            adopt_host(cfg, info, f.ip);
+            step_set(STEP_FIND, UI_STEP_DONE, "\"%s\" at %s, %s (was %s)",
                      f.name, f.ip, state, old);
         } else {
             step_set(STEP_FIND, UI_STEP_DONE, "\"%s\" at %s, %s", f.name, f.ip, state);
@@ -1399,12 +1418,14 @@ static int connect_prepare(AppConfig *cfg, ChiakiConnectInfo *info,
         // a new address.
         PsFound f2;
         ps_discovery_get(disc, &f2);
+        if (f2.found && !f2.by_mac)
+            f2.found = false;      // only the registered console counts here
         if (f2.found && strcmp(f2.ip, cfg->host) != 0) {
             char old[64];
             snprintf(old, sizeof(old), "%s", cfg->host);
-            adopt_host(cfg, info, config_path, f2.ip);
+            adopt_host(cfg, info, f2.ip);
             host_sockaddr(cfg->host, &sa);
-            step_set(STEP_FIND, UI_STEP_DONE, "\"%s\" at %s (was %s - updated)",
+            step_set(STEP_FIND, UI_STEP_DONE, "\"%s\" at %s (was %s)",
                      f2.name, f2.ip, old);
         } else if (f2.found && !f.found) {
             step_set(STEP_FIND, UI_STEP_DONE, "\"%s\" at %s", f2.name, f2.ip);
@@ -1820,8 +1841,9 @@ int main(int argc, char *argv[])
         // Checklist: find the console (its address may have changed), wake
         // it if needed and wait until Remote Play answers.
         g_session_connected = false;
+        g_host_unsaved = false;
         steps_reset(failed_attempts + 1);
-        int prep = connect_prepare(&cfg, &info, &chiaki_log, config_path);
+        int prep = connect_prepare(&cfg, &info, &chiaki_log);
         if (prep < 0) {
             if (g_should_exit) break;
             goto back_to_launcher;
@@ -2003,6 +2025,7 @@ int main(int argc, char *argv[])
             {
                 if (g_session_connected && g_steps[STEP_SESSION].state != UI_STEP_DONE) {
                     step_set(STEP_SESSION, UI_STEP_DONE, "Logged in");
+                    connect_confirmed_host(&cfg, config_path);
                     step_set(STEP_VIDEO, UI_STEP_ACTIVE, "Waiting for the first picture...");
                 }
                 steps_draw(NULL);
