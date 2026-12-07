@@ -39,6 +39,7 @@
 #include "ui.h"
 #include "stats.h"
 #include "config_import.h"
+#include "discover.h"
 
 #define APP_DIR     "/media/developer/apps/usr/palm/applications/org.homebrew.chiaki"
 #define CONFIG_PATH APP_DIR "/config.json"
@@ -53,6 +54,7 @@ static volatile bool g_session_ended = false;
 static volatile ChiakiQuitReason g_quit_reason = CHIAKI_QUIT_REASON_NONE;
 static volatile bool g_ps5_sleeping  = false;  // PS5 initiated Rest Mode
 static volatile bool g_back_to_menu  = false;  // leave the stream, show the main menu
+static volatile bool g_session_connected = false;  // PS5 accepted the login
 
 static ChiakiSession  g_session;
 static SDL_Window    *g_window   = NULL;
@@ -134,7 +136,8 @@ static void session_event_cb(ChiakiEvent *event, void *user)
     switch (event->type)
     {
     case CHIAKI_EVENT_CONNECTED:
-        app_log("[APP] Connected to PS5\n");
+        app_log_always("[APP] Connected to PS5\n");
+        g_session_connected = true;
         break;
     case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
         app_log("[APP] PIN requested — register first using chiaki-ng on PC\n");
@@ -1067,11 +1070,10 @@ static bool wait_cancellable(Uint32 ms, const char *text)
     return true;
 }
 
-// Show an explanation until any remote or controller button is pressed
+// Keep calling draw() until any remote or controller button is pressed
 // (or 2 minutes pass).
-static void show_message_until_key(const char *title, const char *detail)
+static void wait_any_key(void (*draw)(const void *), const void *ctx)
 {
-    app_log_always("[APP] Showing message: %s\n", title);
     SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
     Uint32 start = SDL_GetTicks();
     unsigned presses = input_button_presses(g_input_ctx);
@@ -1099,7 +1101,7 @@ static void show_message_until_key(const char *title, const char *detail)
         if (done)
             break;
 
-        ui_render_message(g_renderer, title, detail);
+        draw(ctx);
         SDL_RenderPresent(g_renderer);
         SDL_Delay(16);
     }
@@ -1108,6 +1110,22 @@ static void show_message_until_key(const char *title, const char *detail)
     // (e.g. Cross -> Enter); drop it so the main screen doesn't act on it.
     SDL_Delay(50);
     SDL_FlushEvents(SDL_KEYDOWN, SDL_KEYUP);
+}
+
+typedef struct { const char *title, *detail; } MessageText;
+
+static void draw_message(const void *ctx)
+{
+    const MessageText *m = ctx;
+    ui_render_message(g_renderer, m->title, m->detail);
+}
+
+// Show an explanation until any remote or controller button is pressed.
+static void show_message_until_key(const char *title, const char *detail)
+{
+    app_log_always("[APP] Showing message: %s\n", title);
+    MessageText m = { title, detail };
+    wait_any_key(draw_message, &m);
 }
 
 // Is the PS5's Remote Play port accepting connections?  Waits up to timeout_ms.
@@ -1153,6 +1171,278 @@ static bool ps5_port_open(const struct sockaddr_in *sa, int timeout_ms)
     }
     close(probe);
     return open;
+}
+
+// ── Connection checklist ─────────────────────────────────────────────────────
+// Every step of connecting is shown at once with what really happened, so a
+// wrong address or a sleeping console is visible instead of a generic
+// "Connecting...".  Each change is also logged as [CONNECT].
+
+enum { STEP_FIND, STEP_WAKE, STEP_READY, STEP_SESSION, STEP_VIDEO, STEP_COUNT };
+
+static UiStep g_steps[STEP_COUNT];
+static char   g_steps_title[64];
+
+static void steps_reset(int try_no)
+{
+    static const char *labels[STEP_COUNT] = {
+        "Find PS5 on the network",
+        "Wake PS5",
+        "PS5 accepts Remote Play",
+        "Log in to the PS5",
+        "Receive video",
+    };
+    for (int i = 0; i < STEP_COUNT; i++) {
+        g_steps[i].label = labels[i];
+        g_steps[i].state = UI_STEP_PENDING;
+        g_steps[i].detail[0] = '\0';
+    }
+    if (try_no > 1)
+        snprintf(g_steps_title, sizeof(g_steps_title),
+                 "Connecting to PS5 - try %d of %d", try_no, MAX_FAILED_ATTEMPTS);
+    else
+        snprintf(g_steps_title, sizeof(g_steps_title), "Connecting to PS5");
+}
+
+static void step_set(int i, UiStepState st, const char *fmt, ...)
+{
+    static const char *names[] = { "pending", "working", "done", "skipped",
+                                   "warning", "FAILED" };
+    char text[sizeof(g_steps[i].detail)];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+
+    // Log real changes only: a countdown "(12 s left)" at the end of the
+    // text is redrawn every frame but not logged.
+    size_t same = strcspn(text, "(");
+    bool changed = g_steps[i].state != st ||
+                   strncmp(g_steps[i].detail, text, same) != 0 ||
+                   strcspn(g_steps[i].detail, "(") != same;
+    g_steps[i].state = st;
+    memcpy(g_steps[i].detail, text, sizeof(text));
+    if (changed)
+        app_log_always("[CONNECT] %s: %s - %s\n", g_steps[i].label,
+                       names[st], g_steps[i].detail);
+}
+
+static void steps_draw(const char *footer)
+{
+    SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+    ui_render_steps(g_renderer, g_steps_title, g_steps, STEP_COUNT,
+                    footer ? footer : "Back: cancel");
+    SDL_RenderPresent(g_renderer);
+}
+
+// Handle pending Back/Home.  Returns false if the user cancelled.
+static bool steps_poll(void)
+{
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev))
+        if (handle_cancel_event(&ev))
+            return false;
+    return true;
+}
+
+// Keep the checklist on screen for `ms`.  Returns false if cancelled.
+static bool steps_wait(Uint32 ms, const char *footer)
+{
+    Uint32 end = SDL_GetTicks() + ms;
+    while ((int32_t)(end - SDL_GetTicks()) > 0) {
+        if (!steps_poll())
+            return false;
+        steps_draw(footer);
+        SDL_Delay(16);
+    }
+    return true;
+}
+
+static void draw_steps_footer(const void *footer)
+{
+    SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+    ui_render_steps(g_renderer, g_steps_title, g_steps, STEP_COUNT, footer);
+}
+
+// Final "it didn't work" screen: the checklist (so the failed step is
+// visible) plus what to do about it, until any button is pressed.
+static void steps_show_failure(const char *advice)
+{
+    char footer[512];
+    snprintf(footer, sizeof(footer), "%s%sPress any button to go back to the menu",
+             advice ? advice : "", advice && advice[0] ? "\n\n" : "");
+    app_log_always("[CONNECT] Gave up: %s\n", advice ? advice : "");
+    wait_any_key(draw_steps_footer, footer);
+}
+
+// The console turned up at a different address: use it from now on.
+static void adopt_host(AppConfig *cfg, ChiakiConnectInfo *info,
+                       const char *config_path, const char *ip)
+{
+    char *h = strdup(ip);
+    if (!h) return;
+    free(cfg->host);
+    cfg->host  = h;
+    info->host = cfg->host;
+    bool saved = ui_write_host(config_path, h);
+    app_log_always("[CONNECT] Using PS5 address %s (%s)\n", h,
+                   saved ? "saved to config.json" : "could NOT save config.json");
+}
+
+static bool host_sockaddr(const char *host, struct sockaddr_in *sa)
+{
+    memset(sa, 0, sizeof(*sa));
+    sa->sin_family = AF_INET;
+    sa->sin_port   = htons(9295);
+    return host && inet_pton(AF_INET, host, &sa->sin_addr) == 1;
+}
+
+// Steps 1-3: find the console, wake it if needed, wait for Remote Play.
+// Returns 0 to go on with the session, -1 if the user cancelled, 1 if it
+// can't work (the failed step says why).
+static int connect_prepare(AppConfig *cfg, ChiakiConnectInfo *info,
+                           ChiakiLog *log, const char *config_path)
+{
+    // ── 1. Find ────────────────────────────────────────────────────────────
+    step_set(STEP_FIND, UI_STEP_ACTIVE, "Searching the local network...");
+    steps_draw(NULL);
+    PsDiscovery *disc = ps_discovery_start(log, cfg->ps5_mac);
+    PsFound f;
+    memset(&f, 0, sizeof(f));
+    if (disc) {
+        Uint32 end = SDL_GetTicks() + 3000;
+        while ((int32_t)(end - SDL_GetTicks()) > 0) {
+            if (!steps_poll()) { ps_discovery_stop(disc); return -1; }
+            ps_discovery_get(disc, &f);
+            if (f.found) break;
+            steps_draw(NULL);
+            SDL_Delay(16);
+        }
+    }
+
+    bool have_host = cfg->host && cfg->host[0];
+    if (f.found) {
+        const char *state = f.ready ? "awake" : f.standby ? "in rest mode" : "state unknown";
+        if (!have_host || strcmp(cfg->host, f.ip) != 0) {
+            char old[64];
+            snprintf(old, sizeof(old), "%s", have_host ? cfg->host : "none");
+            adopt_host(cfg, info, config_path, f.ip);
+            step_set(STEP_FIND, UI_STEP_DONE, "\"%s\" at %s, %s (was %s - updated)",
+                     f.name, f.ip, state, old);
+        } else {
+            step_set(STEP_FIND, UI_STEP_DONE, "\"%s\" at %s, %s", f.name, f.ip, state);
+        }
+    } else if (!have_host) {
+        step_set(STEP_FIND, UI_STEP_FAILED,
+                 "No PS5 answered, and no IP address is saved");
+        ps_discovery_stop(disc);
+        return 1;
+    } else if (!disc) {
+        step_set(STEP_FIND, UI_STEP_WARN,
+                 "Network search unavailable - using saved address %s", cfg->host);
+    } else if (f.others) {
+        step_set(STEP_FIND, UI_STEP_WARN,
+                 "Only other consoles answered - trying saved address %s", cfg->host);
+    } else {
+        step_set(STEP_FIND, UI_STEP_WARN,
+                 "No PS5 answered - trying saved address %s", cfg->host);
+    }
+
+    struct sockaddr_in sa;
+    if (!host_sockaddr(cfg->host, &sa)) {
+        step_set(STEP_FIND, UI_STEP_FAILED, "\"%s\" is not a valid IP address", cfg->host);
+        ps_discovery_stop(disc);
+        return 1;
+    }
+
+    // ── 2. Wake ────────────────────────────────────────────────────────────
+    step_set(STEP_WAKE, UI_STEP_ACTIVE, "Checking whether it is awake...");
+    steps_draw(NULL);
+    if (ps5_port_open(&sa, 700)) {
+        step_set(STEP_WAKE, UI_STEP_SKIPPED, "Already awake");
+        step_set(STEP_READY, UI_STEP_DONE, "Remote Play is answering at %s", cfg->host);
+        ps_discovery_stop(disc);
+        return 0;
+    }
+
+    bool woke = false;
+    if (f.found && f.ready) {
+        step_set(STEP_WAKE, UI_STEP_SKIPPED, "Already awake");
+    } else if (!cfg->wakeup) {
+        step_set(STEP_WAKE, UI_STEP_SKIPPED, "Wake-up is turned off in the settings");
+    } else {
+        bool psn = cfg->psn_refresh_token && cfg->psn_refresh_token[0];
+        if (psn)
+            do_psn_wakeup(cfg, log);
+        else
+            do_wakeup(cfg, log);
+        woke = true;
+        step_set(STEP_WAKE, UI_STEP_DONE, "%s sent %s",
+                 f.standby ? "In rest mode - wake-up" : "Wake-up",
+                 psn ? "through PSN" : "on the local network");
+    }
+
+    // ── 3. Wait for Remote Play ────────────────────────────────────────────
+    int wait_ms = woke ? cfg->wakeup_delay_ms : 10000;
+    if (wait_ms < 5000) wait_ms = 5000;
+    Uint32 start       = SDL_GetTicks();
+    Uint32 deadline    = start + (Uint32)wait_ms;
+    Uint32 next_wakeup = start + 5000;
+    Uint32 next_probe  = start;
+    bool   ready = false;
+    while ((int32_t)(deadline - SDL_GetTicks()) > 0) {
+        if (!steps_poll()) { ps_discovery_stop(disc); return -1; }
+        Uint32 now = SDL_GetTicks();
+        int left_s = (int)((deadline - now + 999) / 1000);
+
+        // The console may only answer the search once it wakes, possibly at
+        // a new address.
+        PsFound f2;
+        ps_discovery_get(disc, &f2);
+        if (f2.found && strcmp(f2.ip, cfg->host) != 0) {
+            char old[64];
+            snprintf(old, sizeof(old), "%s", cfg->host);
+            adopt_host(cfg, info, config_path, f2.ip);
+            host_sockaddr(cfg->host, &sa);
+            step_set(STEP_FIND, UI_STEP_DONE, "\"%s\" at %s (was %s - updated)",
+                     f2.name, f2.ip, old);
+        } else if (f2.found && !f.found) {
+            step_set(STEP_FIND, UI_STEP_DONE, "\"%s\" at %s", f2.name, f2.ip);
+        }
+        if (f2.found) f = f2;
+
+        if (f.found && f.standby)
+            step_set(STEP_READY, UI_STEP_ACTIVE, "PS5 is still in rest mode... (%d s left)", left_s);
+        else if (f.found)
+            step_set(STEP_READY, UI_STEP_ACTIVE, "PS5 is awake, waiting for Remote Play... (%d s left)", left_s);
+        else
+            step_set(STEP_READY, UI_STEP_ACTIVE, "No answer from %s yet... (%d s left)", cfg->host, left_s);
+
+        if (woke && (int32_t)(now - next_wakeup) >= 0) {
+            do_wakeup(cfg, log);
+            next_wakeup = now + 5000;
+        }
+        if ((int32_t)(now - next_probe) >= 0) {
+            steps_draw(NULL);
+            if (ps5_port_open(&sa, 250)) { ready = true; break; }
+            next_probe = SDL_GetTicks() + 500;
+        }
+        steps_draw(NULL);
+        SDL_Delay(16);
+    }
+    ps_discovery_stop(disc);
+
+    if (ready) {
+        step_set(STEP_READY, UI_STEP_DONE, "Remote Play is answering at %s (after %.1f s)",
+                 cfg->host, (SDL_GetTicks() - start) / 1000.0);
+    } else if (f.found) {
+        step_set(STEP_READY, UI_STEP_WARN,
+                 "PS5 answered the search but not Remote Play - trying anyway");
+    } else {
+        step_set(STEP_READY, UI_STEP_WARN,
+                 "Nothing answered at %s in %d s - trying anyway", cfg->host, wait_ms / 1000);
+    }
+    return 0;
 }
 
 // ── Stream settings from config ──────────────────────────────────────────────
@@ -1512,7 +1802,8 @@ int main(int argc, char *argv[])
     while (!g_should_exit)
     {
         attempt++;
-        app_log_always("[APP] Session attempt %d — connecting to %s\n", attempt, cfg.host);
+        app_log_always("[APP] Session attempt %d - saved address %s\n", attempt,
+                       cfg.host && cfg.host[0] ? cfg.host : "(none)");
 
         // Reset per-session flags before every attempt.
         g_session_ended = false;
@@ -1526,75 +1817,20 @@ int main(int argc, char *argv[])
         stats_set_video_format(&g_stream_stats, cfg.video_width, cfg.video_height, cfg.video_fps,
                              info.video_profile.codec);
 
-        // Show a minimal loading screen immediately.
-        ui_render_loading(g_renderer, "Connecting");
-        SDL_RenderPresent(g_renderer);
-
-        // ── Wakeup ───────────────────────────────────────────────────────────
-        // Send wakeup on the first attempt only.  Poll until the PS5 becomes
-        // reachable (TCP connect to port 9295) rather than using a fixed delay
-        // so we connect the moment it is ready whether it was asleep or awake.
-        // Resend the wakeup packet every 5s in case the first UDP was lost.
-        if (cfg.wakeup && attempt == 1)
-        {
-            struct sockaddr_in sa;
-            memset(&sa, 0, sizeof(sa));
-            sa.sin_family = AF_INET;
-            sa.sin_port   = htons(9295);
-            inet_pton(AF_INET, cfg.host, &sa.sin_addr);
-
-            // Already awake?  Skip the wakeup entirely.  This matters for PSN
-            // cloud wakeup in particular: it opens a Remote Play session on the
-            // PS5 through Sony's servers, which then collides with our own
-            // connection ("Remote Play on Console is already in use").
-            if (ps5_port_open(&sa, 1000))
-            {
-                app_log_always("[WAKEUP] PS5 already awake - skipping wakeup\n");
-            }
-            else
-            {
-                if (cfg.psn_refresh_token && cfg.psn_refresh_token[0])
-                    do_psn_wakeup(&cfg, &chiaki_log);
-                else
-                    do_wakeup(&cfg, &chiaki_log);
-
-                Uint32 deadline    = SDL_GetTicks() + (Uint32)cfg.wakeup_delay_ms;
-                Uint32 next_wakeup = SDL_GetTicks() + 5000;
-                app_log_always("[WAKEUP] Waiting up to %dms for PS5 to become ready...\n",
-                        cfg.wakeup_delay_ms);
-                bool ps5_ready = false;
-                SDL_Event ev;
-
-                while (!g_should_exit && !g_back_to_menu && SDL_GetTicks() < deadline)
-                {
-                    while (SDL_PollEvent(&ev))
-                        if (handle_cancel_event(&ev)) break;
-                    if (g_should_exit || g_back_to_menu) break;
-
-                    ui_render_loading(g_renderer, "Waking console");
-                    SDL_RenderPresent(g_renderer);
-
-                    if (SDL_GetTicks() >= next_wakeup)
-                    {
-                        do_wakeup(&cfg, &chiaki_log);
-                        next_wakeup = SDL_GetTicks() + 5000;
-                    }
-
-                    if (ps5_port_open(&sa, 1000))
-                    {
-                        app_log_always("[WAKEUP] PS5 is ready (port 9295 open)\n");
-                        ps5_ready = true;
-                        break;
-                    }
-                    SDL_Delay(500);
-                }
-                if (!ps5_ready && !g_should_exit && !g_back_to_menu)
-                    app_log_always("[WAKEUP] Deadline reached - attempting connection anyway\n");
-            }
-            if (g_should_exit)
-                break;
-            if (g_back_to_menu)
-                goto back_to_launcher;
+        // Checklist: find the console (its address may have changed), wake
+        // it if needed and wait until Remote Play answers.
+        g_session_connected = false;
+        steps_reset(failed_attempts + 1);
+        int prep = connect_prepare(&cfg, &info, &chiaki_log, config_path);
+        if (prep < 0) {
+            if (g_should_exit) break;
+            goto back_to_launcher;
+        }
+        if (prep > 0) {
+            steps_show_failure(cfg.host && cfg.host[0]
+                ? "Check that the PS5 is on and on the same network as the TV."
+                : "Turn the PS5 on, or enter its IP address on the main screen.");
+            goto back_to_launcher;
         }
 
         // Tell the PS5 it's a DualSense (so it sends haptics and trigger
@@ -1605,18 +1841,21 @@ int main(int argc, char *argv[])
                        info.enable_dualsense ? "DualSense" : "DualShock 4",
                        cfg.dualsense_effects ? "on" : "off");
         input_ds_reset(input_ctx);
+        step_set(STEP_SESSION, UI_STEP_ACTIVE, "Logging in as %s...",
+                 info.enable_dualsense ? "a DualSense" : "a DualShock 4");
+        steps_draw(NULL);
         ChiakiErrorCode err = chiaki_session_init(&g_session, &info, &chiaki_log);
         if (err != CHIAKI_ERR_SUCCESS)
         {
             app_log_always("[APP] chiaki_session_init failed: %s\n", chiaki_error_string(err));
+            step_set(STEP_SESSION, UI_STEP_FAILED, "Couldn't start a session: %s",
+                     chiaki_error_string(err));
             if (++failed_attempts >= MAX_FAILED_ATTEMPTS)
             {
-                show_message_until_key("Connection failed",
-                    "Couldn't start a session with the PS5.\n"
-                    "Check that it is on and on the same network as the TV.");
+                steps_show_failure("Check that the PS5 is on and on the same network as the TV.");
                 goto back_to_launcher;
             }
-            if (!wait_cancellable(5000, "Retrying")) {
+            if (!steps_wait(5000, "Trying again in a few seconds - Back: cancel")) {
                 if (g_should_exit) break;
                 goto back_to_launcher;
             }
@@ -1647,14 +1886,14 @@ int main(int argc, char *argv[])
         {
             app_log_always("[APP] chiaki_session_start failed: %s\n", chiaki_error_string(err));
             chiaki_session_fini(&g_session);
+            step_set(STEP_SESSION, UI_STEP_FAILED, "Couldn't start a session: %s",
+                     chiaki_error_string(err));
             if (++failed_attempts >= MAX_FAILED_ATTEMPTS)
             {
-                show_message_until_key("Connection failed",
-                    "Couldn't start a session with the PS5.\n"
-                    "Check that it is on and on the same network as the TV.");
+                steps_show_failure("Check that the PS5 is on and on the same network as the TV.");
                 goto back_to_launcher;
             }
-            if (!wait_cancellable(5000, "Retrying")) {
+            if (!steps_wait(5000, "Trying again in a few seconds - Back: cancel")) {
                 if (g_should_exit) break;
                 goto back_to_launcher;
             }
@@ -1762,8 +2001,11 @@ int main(int argc, char *argv[])
             // frames so the NDL plane underneath shows through.
             if (!g_have_video_frame)
             {
-                ui_render_loading(g_renderer, "Starting stream");
-                SDL_RenderPresent(g_renderer);
+                if (g_session_connected && g_steps[STEP_SESSION].state != UI_STEP_DONE) {
+                    step_set(STEP_SESSION, UI_STEP_DONE, "Logged in");
+                    step_set(STEP_VIDEO, UI_STEP_ACTIVE, "Waiting for the first picture...");
+                }
+                steps_draw(NULL);
                 SDL_Delay(16);
             }
             else
@@ -1859,18 +2101,35 @@ int main(int argc, char *argv[])
         else
             failed_attempts++;
 
+        const char *why_title, *why_detail;
+        quit_reason_message(g_quit_reason, &why_title, &why_detail);
+        if (!g_have_video_frame) {
+            // Mark where it stopped on the checklist.
+            int at = g_session_connected ? STEP_VIDEO : STEP_SESSION;
+            step_set(at, UI_STEP_FAILED, "%s (%s)", why_title,
+                     chiaki_quit_reason_string(g_quit_reason));
+        }
+
         if (is_permanent_failure(g_quit_reason) ||
             failed_attempts >= MAX_FAILED_ATTEMPTS)
         {
-            const char *title, *detail;
-            quit_reason_message(g_quit_reason, &title, &detail);
-            show_message_until_key(title, detail);
+            if (g_have_video_frame)
+                show_message_until_key(why_title, why_detail);
+            else
+                steps_show_failure(why_detail);
             goto back_to_launcher;
         }
 
         app_log_always("[APP] Session ended (%s) - retrying in 4s (failed attempts: %d/%d)\n",
                        chiaki_quit_reason_string(g_quit_reason),
                        failed_attempts, MAX_FAILED_ATTEMPTS);
+        if (!g_have_video_frame) {
+            if (!steps_wait(4000, "Trying again in a few seconds - Back: cancel")) {
+                if (g_should_exit) break;
+                goto back_to_launcher;
+            }
+            continue;
+        }
         if (!wait_cancellable(4000, "Reconnecting")) {
             if (g_should_exit) break;
             goto back_to_launcher;

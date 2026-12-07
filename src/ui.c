@@ -1103,6 +1103,110 @@ void ui_render_message(SDL_Renderer *r, const char *title, const char *detail)
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
+ * Connection checklist
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+void ui_render_steps(SDL_Renderer *r, const char *title, const UiStep *steps,
+                     int count, const char *footer)
+{
+    int sw = SCREEN_W, sh = SCREEN_H;
+    (void)SDL_GetRendererOutputSize(r, &sw, &sh);
+
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+    set_color(r, COL_BG);
+    fill_rect(r, 0, 0, sw, sh);
+    set_color(r, COL_ACCENT);
+    fill_rect(r, 0, 0, sw, 6);
+    set_color(r, COL_TEXT_FAINT);
+    draw_text(r, 40, 30, "CHIAKI", 3);
+
+    const int row_h = 110;
+    const int box_w = 1100;
+    int x = (sw - box_w) / 2;
+    int y = (sh - (count * row_h)) / 2 - 40;
+
+    set_color(r, COL_TEXT);
+    draw_text_centered(r, sw / 2, y - 110, title ? title : "Connecting", 4);
+
+    Uint32 t = SDL_GetTicks();
+    for (int i = 0; i < count; i++, y += row_h) {
+        const UiStep *s = &steps[i];
+        const int bs = 56;            /* badge size */
+        int bx = x, by = y + 4;
+
+        /* Badge */
+        const char *mark = "";
+        switch (s->state) {
+        case UI_STEP_DONE:    set_color(r, COL_SUCCESS); mark = "OK"; break;
+        case UI_STEP_FAILED:  set_color(r, COL_ERROR);   mark = "X";  break;
+        case UI_STEP_WARN:    set_color(r, COL_WARNING); mark = "!";  break;
+        case UI_STEP_SKIPPED: set_color(r, COL_CARD);    mark = "-";  break;
+        case UI_STEP_ACTIVE: {
+            /* pulsing PlayStation blue */
+            int phase = (int)((t / 30) % 40);
+            int b = phase < 20 ? phase : 40 - phase;
+            set_color(r, 0x00, 0x48 + b * 3, 0xa0 + b * 3, 0xff);
+            break;
+        }
+        default:              set_color(r, COL_BORDER);  break;
+        }
+        fill_rounded_rect(r, bx, by, bs, bs, 10);
+        if (s->state == UI_STEP_PENDING) {
+            set_color(r, COL_BG);
+            fill_rounded_rect(r, bx + 4, by + 4, bs - 8, bs - 8, 8);
+        }
+        if (s->state == UI_STEP_ACTIVE) {
+            /* three dots running inside the badge */
+            int on = (int)((t / 250) % 3);
+            for (int d = 0; d < 3; d++) {
+                set_color(r, d == on ? 0xff : 0x9c, d == on ? 0xff : 0xc8,
+                          0xff, 0xff);
+                fill_rect(r, bx + 12 + d * 13, by + bs / 2 - 3, 7, 7);
+            }
+        } else if (mark[0]) {
+            set_color(r, COL_TEXT);
+            draw_text_centered(r, bx + bs / 2, by + bs / 2 - 10, mark, 3);
+        }
+
+        /* Label and detail */
+        int tx = bx + bs + 32;
+        if (s->state == UI_STEP_PENDING || s->state == UI_STEP_SKIPPED)
+            set_color(r, COL_TEXT_DIM);
+        else
+            set_color(r, COL_TEXT);
+        draw_text(r, tx, y + 2, s->label ? s->label : "", 3);
+
+        if (s->detail[0]) {
+            switch (s->state) {
+            case UI_STEP_FAILED: set_color(r, COL_ERROR);    break;
+            case UI_STEP_WARN:   set_color(r, COL_WARNING);  break;
+            default:             set_color(r, COL_TEXT_DIM); break;
+            }
+            draw_text(r, tx, y + 40, s->detail, 2);
+        }
+    }
+
+    if (footer) {
+        /* may hold several lines ('\n'); the last one sits at the bottom */
+        int lines = 1;
+        for (const char *c = footer; *c; c++) lines += (*c == '\n');
+        int fy = sh - 90 - (lines - 1) * 34;
+        const char *p = footer;
+        for (int i = 0; i < lines; i++, fy += 34) {
+            const char *nl = strchr(p, '\n');
+            size_t n = nl ? (size_t)(nl - p) : strlen(p);
+            char line[160];
+            if (n >= sizeof(line)) n = sizeof(line) - 1;
+            memcpy(line, p, n);
+            line[n] = '\0';
+            set_color(r, i == lines - 1 ? COL_TEXT_FAINT : COL_TEXT);
+            draw_text_centered(r, sw / 2, fy, line, 2);
+            p = nl ? nl + 1 : p + n;
+        }
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
  * Stats overlay
  * ══════════════════════════════════════════════════════════════════════════ */
 
@@ -1216,7 +1320,7 @@ static bool ui_valid_ipv4(const char *s)
     return inet_pton(AF_INET, s, &a) == 1;
 }
 
-static bool ui_write_host(const char *config_path, const char *host)
+bool ui_write_host(const char *config_path, const char *host)
 {
     if (!config_path || !host || !host[0]) return false;
     struct json_object *root = json_object_from_file(config_path);

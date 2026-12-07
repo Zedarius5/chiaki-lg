@@ -126,8 +126,12 @@ typedef struct {
 // The PS5 sends haptics as audio (10 ms frames).  On Bluetooth they become
 // rumble, averaged over 30 ms like chiaki-ng does, so the controller isn't
 // flooded with reports.
-#define HAPTIC_INTERVAL_MS       30
-#define HAPTIC_FRAMES_PER_RUMBLE 3
+// Haptics → rumble updates at most this often, and only when the strength
+// changes noticeably: every output report is Bluetooth traffic the TV's
+// shared Wi-Fi/Bluetooth radio has to carry next to the video stream.
+#define HAPTIC_INTERVAL_MS       60
+#define HAPTIC_FRAMES_PER_RUMBLE 6
+#define RUMBLE_MIN_CHANGE        24     // of 255
 
 // Give up on effects if the controller's full input reports don't arrive
 // this long after the first effects report (see ds_watchdog()).
@@ -167,6 +171,8 @@ typedef struct {
     uint8_t  trig_left[11], trig_right[11];   // type + 10 parameter bytes
     bool     rumble_dirty;
     uint8_t  rumble_left, rumble_right;
+    uint8_t  sent_left, sent_right;     // motors as last sent
+    unsigned haptic_dropped;            // frames skipped because the lock was busy
     bool     led_dirty;
     uint8_t  led[3];
     int      trigger_intensity;   // 0x00 / 0x60 / 0x90, or -1 = off
@@ -553,8 +559,13 @@ static bool ds_take_report(DsState *ds, uint8_t report[DS_BT_REPORT_SIZE])
                      ? ds->haptic_frames : HAPTIC_FRAMES_PER_RUMBLE;
         uint32_t strength = ds->haptic_sum / div;
         if (strength > 0xFFFF) strength = 0xFFFF;
-        if (strength > 0 || ds->haptic_on) {
-            ds->rumble_left = ds->rumble_right = (uint8_t)(strength >> 8);
+        uint8_t level = (uint8_t)(strength >> 8);
+        int diff = (int)level - (int)ds->sent_left;
+        if (diff < 0) diff = -diff;
+        // Send only real changes: stopping, or a step of RUMBLE_MIN_CHANGE.
+        if ((strength > 0 || ds->haptic_on) &&
+            ((level == 0) != (ds->sent_left == 0) || diff >= RUMBLE_MIN_CHANGE)) {
+            ds->rumble_left = ds->rumble_right = level;
             ds->rumble_dirty = true;
         }
         ds->haptic_on = strength > 0;
@@ -576,6 +587,8 @@ static bool ds_take_report(DsState *ds, uint8_t report[DS_BT_REPORT_SIZE])
             fx[DS_FX_FLAG0] |= 0x01;   // firmware older than update 2.21
         fx[DS_FX_MOTOR_LEFT]  = ds->rumble_left;
         fx[DS_FX_MOTOR_RIGHT] = ds->rumble_right;
+        ds->sent_left  = ds->rumble_left;
+        ds->sent_right = ds->rumble_right;
         ds->rumble_dirty = false;
         send = true;
     }
@@ -700,8 +713,12 @@ static void *ds_writer(void *arg)
     pthread_mutex_lock(&ds->mutex);
     while (ds->writer_running) {
         if (ds->fd < 0 && ds->wfd >= 0) {   // reader closed the device
-            close(ds->wfd);
+            int old = ds->wfd;
             ds->wfd = -1;
+            pthread_mutex_unlock(&ds->mutex);
+            close(old);
+            pthread_mutex_lock(&ds->mutex);
+            continue;
         }
         if (ds->disabled || !ds->allowed)
             ds_drop_pending(ds);
@@ -752,12 +769,15 @@ static void ds_close(InputContext *ctx, const char *why)
     DsState *ds = &ctx->ds;
     if (ds->fd < 0) return;
     app_log_always("[DS] Closing %s (%s)\n", ds->path, why);
+    // Never hold the mutex across a syscall: chiaki's network thread takes
+    // it for every haptics frame.
     pthread_mutex_lock(&ds->mutex);
-    close(ds->fd);
+    int fd = ds->fd;
     ds->fd = -1;          // the writer closes its copy
     ds->enhanced = false;
     ds_drop_pending(ds);
     pthread_mutex_unlock(&ds->mutex);
+    close(fd);
     ds_signal(ctx);
 }
 
@@ -835,28 +855,40 @@ static void ds_read_input(InputContext *ctx)
 static void ds_watchdog(InputContext *ctx)
 {
     DsState *ds = &ctx->ds;
+    // Decide under the mutex, log after releasing it.
+    bool cut = false, stats = false;
+    long since = 0;
+    DsState snap;
     pthread_mutex_lock(&ds->mutex);
     if (ds->fd >= 0 && ds->written) {
-        long since = ms_elapsed(&ds->first_write);
+        since = ms_elapsed(&ds->first_write);
         if (!ds->enhanced && !ds->disabled && since >= DS_ENHANCED_TIMEOUT_MS) {
             ds->disabled = true;
             ds->notice = true;
             ds_drop_pending(ds);
-            app_log_always("[DS] No full input reports %ld ms after the first effects "
-                           "report - rumble and triggers OFF for this run. If the "
-                           "controller stopped responding, turn it off and on.\n", since);
+            cut = true;
         }
         long every = since < 30000 ? 3000 : 15000;
         if (ms_elapsed(&ds->last_stats) >= every) {
             get_monotonic(&ds->last_stats);
-            app_log_always("[DS] Stats after %ld ms: evdev events=%u, raw simple=%u, "
-                           "raw full=%u, bad=%u, writes=%u, write errors=%u, slowest write=%ld ms%s\n",
-                           since, ds->evdev_events, ds->hid_simple, ds->hid_full,
-                           ds->bad_reports, ds->writes, ds->write_errors,
-                           ds->slowest_write_ms, ds->disabled ? ", effects OFF" : "");
+            stats = true;
+            snap = *ds;
         }
     }
     pthread_mutex_unlock(&ds->mutex);
+
+    if (cut)
+        app_log_always("[DS] No full input reports %ld ms after the first effects "
+                       "report - rumble and triggers OFF for this run. If the "
+                       "controller stopped responding, turn it off and on.\n", since);
+    if (stats)
+        app_log_always("[DS] Stats after %ld ms: evdev events=%u, raw simple=%u, "
+                       "raw full=%u, bad=%u, writes=%u, write errors=%u, slowest write=%ld ms, "
+                       "haptics frames dropped=%u%s\n",
+                       since, snap.evdev_events, snap.hid_simple, snap.hid_full,
+                       snap.bad_reports, snap.writes, snap.write_errors,
+                       snap.slowest_write_ms, snap.haptic_dropped,
+                       snap.disabled ? ", effects OFF" : "");
 }
 
 // Log the report descriptor's size and whether it declares report 0x31 —
@@ -1460,7 +1492,12 @@ void input_ds_haptics_frame(InputContext *ctx, const uint8_t *buf, size_t size)
     if (!ctx) return;
     uint16_t strength = ds_haptics_strength(buf, size);
     DsState *ds = &ctx->ds;
-    pthread_mutex_lock(&ds->mutex);
+    // Runs on chiaki's network thread, which also carries video: never wait
+    // for the lock.  A dropped frame only means a 10 ms-coarser rumble.
+    if (pthread_mutex_trylock(&ds->mutex) != 0) {
+        ds->haptic_dropped++;   // racy counter, diagnostics only
+        return;
+    }
     bool start = false;
     if (ds->rumble_intensity >= 0 && !ds->disabled) {
         start = ds->haptic_frames == 0 && !ds->haptic_on;
@@ -1499,6 +1536,7 @@ void input_ds_haptic_intensity(InputContext *ctx, ChiakiDualSenseEffectIntensity
     }
     if (ds->rumble_intensity < 0) {   // switched off: stop the motors
         ds->rumble_left = ds->rumble_right = 0;
+        ds->sent_left = ds->sent_right = 0;
         ds->rumble_dirty = true;
         ds->haptic_sum = 0;
         ds->haptic_frames = 0;
@@ -1564,6 +1602,7 @@ void input_ds_reset(InputContext *ctx)
         ds->trig_left[0] = ds->trig_right[0] = DS_TRIGGER_EFFECT_OFF;
         ds->trig_dirty = true;
         ds->rumble_left = ds->rumble_right = 0;
+        ds->sent_left = ds->sent_right = 0;
         ds->rumble_dirty = true;
     }
     ds->haptic_sum = 0;

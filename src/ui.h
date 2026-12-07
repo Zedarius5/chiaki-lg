@@ -20,6 +20,32 @@ void ui_render_loading(SDL_Renderer *renderer, const char *base_text);
 // detail may contain '\n' for multiple lines.  Does NOT call SDL_RenderPresent().
 void ui_render_message(SDL_Renderer *renderer, const char *title, const char *detail);
 
+// ── Connection checklist ───────────────────────────────────────────────────
+// Every step of connecting is listed at once, each with its real state and a
+// one-line detail of what happened ("Found at 192.168.2.40", "Already awake").
+typedef enum {
+    UI_STEP_PENDING,   // not reached yet
+    UI_STEP_ACTIVE,    // in progress (animated)
+    UI_STEP_DONE,
+    UI_STEP_SKIPPED,   // not needed
+    UI_STEP_WARN,      // didn't work, but we carry on
+    UI_STEP_FAILED,
+} UiStepState;
+
+typedef struct {
+    const char *label;
+    UiStepState state;
+    char        detail[128];
+} UiStep;
+
+// Draws the checklist; `footer` (may be NULL, may hold newlines) goes at the bottom.  Does NOT
+// call SDL_RenderPresent().
+void ui_render_steps(SDL_Renderer *r, const char *title, const UiStep *steps,
+                     int count, const char *footer);
+
+// Save the PS5's address to config.json ("host").
+bool ui_write_host(const char *config_path, const char *host);
+
 // Show the launcher/setup screen.
 // Displayed on every launch. Lets the user:
 //  - enter PS5 IP address

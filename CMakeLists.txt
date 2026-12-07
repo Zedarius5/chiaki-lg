@@ -131,6 +131,7 @@ add_executable(chiaki-webos
     src/audio.c
     src/input.c
     src/dualsense.c
+    src/discover.c
     src/ui.c
     src/stats.c
 )

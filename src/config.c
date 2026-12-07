@@ -137,11 +137,6 @@ int config_load(AppConfig *cfg, const char *path)
         cfg->psn_refresh_token = NULL;
     }
 
-    if (cfg->wakeup && (!cfg->host || !cfg->host[0])) {
-        fprintf(stderr, "[CONFIG] Warning: wakeup=true but host not set — wakeup disabled\n");
-        cfg->wakeup = false;
-    }
-
     json_object_put(root);
 
     fprintf(stderr, "[CONFIG] Loaded: host=%s ps5=%d %dx%d@%dfps %dkbps "
