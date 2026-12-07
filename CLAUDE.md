@@ -9,7 +9,7 @@ All work so far is on branch **`connection-fixes`**. Nothing is merged to `main`
 
 ## Danny's setup
 
-- **TV:** LG webOS, Developer Mode + Homebrew Channel, not rooted. IP `192.168.2.140`.
+- **TV:** LG webOS, Developer Mode + Homebrew Channel, not rooted. IP `192.168.2.147` (was .140 before Dec 2026; DHCP can move it - update with `ares-setup-device --modify lgtv --info "host=<ip>"`).
   Dev Manager's terminal runs as user `prisoner`.
 - **PS5:** "Zedstation 5", IP `192.168.2.137`, registered through chiaki-ng on a Mac.
   chiaki-ng on the Mac streams fine.
@@ -44,7 +44,7 @@ SHA256SUMS). Pushing a `v*` tag also publishes a GitHub Release.
 - A build takes about 3 minutes with a warm cache and about 4 minutes cold.
 
 **Local install from the Mac:** the ares device `lgtv`
-(`prisoner@192.168.2.140:9922`) is set up. Download the CI artifact with
+(`prisoner@192.168.2.147:9922`) is set up. Download the CI artifact with
 `gh run download <id> --name chiaki-lg-ipk --dir build-artifacts`, check it
 against `SHA256SUMS.txt`, then `ares-install --device lgtv <ipk>`. The config
 has survived every install so far; a backup is in `tv-backup/` (local only,
@@ -52,7 +52,7 @@ holds keys, excluded via `.git/info/exclude`).
 
 `ares-shell` and `ares-pull` do NOT work with the TV profile. Read logs over
 ssh instead: `ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa
--p 9922 prisoner@192.168.2.140 "grep CONNECT /tmp/chiaki.log"` with key
+-p 9922 prisoner@192.168.2.147 "grep CONNECT /tmp/chiaki.log"` with key
 `~/.ssh/lgtv_webos`. The key has a passphrase: Danny runs
 `ssh-add -t 8h ~/.ssh/lgtv_webos` himself, then BatchMode ssh works.
 The prisoner jail can't see the controller's hidraw node, so DualSense
