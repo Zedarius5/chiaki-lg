@@ -50,6 +50,11 @@ against `SHA256SUMS.txt`, then `ares-install --device lgtv <ipk>`. The config
 has survived every install so far; a backup is in `tv-backup/` (local only,
 holds keys, excluded via `.git/info/exclude`).
 
+If the TV's IP changes, run `tools/find-tv.sh`: it scans the Mac's /24 for
+port 9922, recognises the TV by its SSH host key (saved in
+`tv-backup/tv_hostkey`), and updates the ares device and known_hosts.
+`tools/tv.sh '<cmd>'` runs a command on the TV at the ares device's address.
+
 `ares-shell` and `ares-pull` do NOT work with the TV profile. Read logs over
 ssh instead: `ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa
 -p 9922 prisoner@192.168.2.147 "grep CONNECT /tmp/chiaki.log"` with key
