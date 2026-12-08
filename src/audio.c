@@ -4,8 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Forward declaration — defined in main.c, shared via app_log.h */
-extern void app_log(const char *fmt, ...);
+#include "app_log.h"
 
 /* ------------------------------------------------------------------------- */
 /* SS4S compatibility layer                                                   */
@@ -34,7 +33,9 @@ static void audio_header_cb(ChiakiAudioHeader *header, void *user)
 {
     AudioContext *ctx = (AudioContext *)user;
 
-    app_log("[AUDIO/SS4S] Header: rate=%u ch=%u bits=%u frame_size=%u\n",
+    // Always logged: shows whether the PS5 sends stereo or surround (the
+    // launch request asks for "5.1").
+    app_log_always("[AUDIO] Stream from the PS5: %u channels, %u Hz, %u bits, %u samples per frame\n",
             header->rate, header->channels, header->bits, header->frame_size);
 
     ctx->channels = header->channels;  /* kept for reference / future use */
@@ -49,10 +50,11 @@ static void audio_header_cb(ChiakiAudioHeader *header, void *user)
     int rc = SS4S_PlayerAudioOpen(ctx->player, &info);
     if (rc == SS4S_OK) {
         ctx->opened = true;
-        app_log("[AUDIO/SS4S] PlayerAudioOpen OK  ch=%d rate=%d\n",
+        app_log_always("[AUDIO] TV audio output opened: %d channels, %d Hz\n",
                 info.numOfChannels, info.sampleRate);
     } else {
-        app_log("[AUDIO/SS4S] PlayerAudioOpen FAILED rc=%d\n", rc);
+        app_log_always("[AUDIO] TV audio output FAILED to open (%d channels, rc=%d)\n",
+                       info.numOfChannels, rc);
     }
 }
 
