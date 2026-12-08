@@ -132,6 +132,7 @@ typedef struct {
 #define HAPTIC_INTERVAL_MS       60
 #define HAPTIC_FRAMES_PER_RUMBLE 6
 #define RUMBLE_MIN_CHANGE        24     // of 255
+#define DS_STALL_MS              1000   // full reports normally arrive every ~8 ms
 
 // Give up on effects if the controller's full input reports don't arrive
 // this long after the first effects report (see ds_watchdog()).
@@ -158,6 +159,7 @@ typedef struct {
     uint8_t  seq;
     struct timespec first_write, last_stats;
     struct timespec enhanced_since, last_state_log;
+    struct timespec last_full;          // last full input report (reader thread)
 
     // Diagnostics
     unsigned evdev_events, hid_simple, hid_full, bad_reports;
@@ -830,6 +832,7 @@ static void ds_read_input(InputContext *ctx)
             continue;
         }
         ds->hid_full++;
+        get_monotonic(&ds->last_full);
         if (!ds->enhanced) {
             ds->enhanced = true;
             get_monotonic(&ds->enhanced_since);
@@ -856,8 +859,9 @@ static void ds_watchdog(InputContext *ctx)
 {
     DsState *ds = &ctx->ds;
     // Decide under the mutex, log after releasing it.
-    bool cut = false, stats = false;
-    long since = 0;
+    bool cut = false, stalled = false, stats = false;
+    long since = 0, silent = 0;
+    unsigned writes = 0;
     DsState snap;
     pthread_mutex_lock(&ds->mutex);
     if (ds->fd >= 0 && ds->written) {
@@ -867,6 +871,18 @@ static void ds_watchdog(InputContext *ctx)
             ds->notice = true;
             ds_drop_pending(ds);
             cut = true;
+        }
+        // Full reports were flowing and stopped: on this TV that happens
+        // after a burst of rumble reports, and the controller only recovers
+        // when it is turned off and on.  Stop writing so it isn't made worse.
+        if (ds->enhanced && !ds->disabled &&
+            (silent = ms_elapsed(&ds->last_full)) >= DS_STALL_MS) {
+            ds->disabled = true;
+            ds->notice = true;
+            ds_drop_pending(ds);
+            ds->enhanced = false;   // accept evdev again, in case it comes back
+            stalled = true;
+            writes = ds->writes;
         }
         long every = since < 30000 ? 3000 : 15000;
         if (ms_elapsed(&ds->last_stats) >= every) {
@@ -881,6 +897,9 @@ static void ds_watchdog(InputContext *ctx)
         app_log_always("[DS] No full input reports %ld ms after the first effects "
                        "report - rumble and triggers OFF for this run. If the "
                        "controller stopped responding, turn it off and on.\n", since);
+    if (stalled)
+        app_log_always("[DS] Controller stopped sending input %ld ms ago, after %u effects "
+                       "reports - effects OFF for this run\n", silent, writes);
     if (stats)
         app_log_always("[DS] Stats after %ld ms: evdev events=%u, raw simple=%u, "
                        "raw full=%u, bad=%u, writes=%u, write errors=%u, slowest write=%ld ms, "

@@ -1390,16 +1390,15 @@ static int connect_prepare(AppConfig *cfg, ChiakiConnectInfo *info, ChiakiLog *l
     } else if (!cfg->wakeup) {
         step_set(STEP_WAKE, UI_STEP_SKIPPED, "Wake-up is turned off in the settings");
     } else {
-        bool psn = cfg->psn_refresh_token && cfg->psn_refresh_token[0];
-        if (psn)
-            do_psn_wakeup(cfg, log);
-        else
-            do_wakeup(cfg, log);
+        // Local wake-up first.  PSN wake-up opens its own Remote Play session
+        // on the console, which then refuses ours ("already in use"), so it
+        // is only a fallback when the local packet gets no reaction.
+        do_wakeup(cfg, log);
         woke = true;
-        step_set(STEP_WAKE, UI_STEP_DONE, "%s sent %s",
-                 f.standby ? "In rest mode - wake-up" : "Wake-up",
-                 psn ? "through PSN" : "on the local network");
+        step_set(STEP_WAKE, UI_STEP_DONE, "%s sent on the local network",
+                 f.standby ? "In rest mode - wake-up" : "Wake-up");
     }
+    bool   psn_left = woke && cfg->psn_refresh_token && cfg->psn_refresh_token[0];
 
     // ── 3. Wait for Remote Play ────────────────────────────────────────────
     int wait_ms = woke ? cfg->wakeup_delay_ms : 10000;
@@ -1442,6 +1441,12 @@ static int connect_prepare(AppConfig *cfg, ChiakiConnectInfo *info, ChiakiLog *l
         if (woke && (int32_t)(now - next_wakeup) >= 0) {
             do_wakeup(cfg, log);
             next_wakeup = now + 5000;
+        }
+        // Still asleep 12 s after the local wake-up: try PSN once.
+        if (psn_left && !f.ready && now - start >= 12000) {
+            psn_left = false;
+            do_psn_wakeup(cfg, log);
+            step_set(STEP_WAKE, UI_STEP_DONE, "No reaction on the local network - wake-up sent through PSN");
         }
         if ((int32_t)(now - next_probe) >= 0) {
             steps_draw(NULL);
