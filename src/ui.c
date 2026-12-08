@@ -818,7 +818,7 @@ static void draw_ip_field(SDL_Renderer *r, int x, int y, int w, int h,
 /* Left column of the launcher: where the user is in setup. */
 static void draw_setup_stepper(SDL_Renderer *r, int x, int y, int step)
 {
-    static const char *LABELS[3] = { "Get keys", "PS5 address", "Connect" };
+    static const char *LABELS[3] = { "Get keys", "Find PS5", "Connect" };
     static const int   OFFS[3]   = { 0, 300, 650 };
     const int rad = 22;
 
@@ -889,10 +889,9 @@ static void render_setup_screen(SDL_Renderer *r, const char *status,
                                 bool show_keypad)
 {
     /* Determine current step (1-3) for progress display */
-    int step;
-    if (can_connect)        step = 3;   /* everything ready */
-    else if (has_keys)      step = 2;   /* have keys, need valid IP */
-    else                    step = 1;   /* need keys first */
+    /* The PS5 is found on the network when connecting (by its MAC), so
+     * there are only two states: keys missing, or ready. */
+    int step = can_connect ? 3 : 1;
 
     draw_backdrop(r, SCREEN_W, SCREEN_H);
 
@@ -905,11 +904,12 @@ static void render_setup_screen(SDL_Renderer *r, const char *status,
     {
         const char *k = has_keys ? "Keys imported" : "No keys yet";
         char ipl[80];
-        snprintf(ipl, sizeof(ipl), "%s", (ip && ip[0]) ? ip : "No address yet");
+        if (ip && ip[0]) snprintf(ipl, sizeof(ipl), "PS5 last seen at %s", ip);
+        else             snprintf(ipl, sizeof(ipl), "PS5 found automatically");
         int w2 = draw_chip(r, 0, 0, ipl, C_OK, true);
         int w1 = draw_chip(r, 0, 0, k, C_OK, true);
         int cx = SCREEN_W - MARGIN_X - w2;
-        draw_chip(r, cx, MARGIN_Y + 8, ipl, can_import ? C_OK : C_FAINT, false);
+        draw_chip(r, cx, MARGIN_Y + 8, ipl, C_OK, false);
         draw_chip(r, cx - 16 - w1, MARGIN_Y + 8, k, has_keys ? C_OK : C_WARN, false);
     }
 
@@ -933,22 +933,8 @@ static void render_setup_screen(SDL_Renderer *r, const char *status,
             "adb push chiaki-ng-Default.ini \\\n"
             "/media/developer/apps/usr/palm/applications/org.homebrew.chiaki/") + 22;
         draw_numbered(r, LX, y, LW, 3,
-            "Enter your PS5's IP address on the right, then choose Import Config.");
-    } else if (step == 2) {
-        ink(r, C_TEXT, 255);
-        draw_bold(r, LX, y, "Enter your PS5's IP address", 5);
-        y += 35 + 36;
-        ink(r, C_TEXT, 255);
-        y += wrap_text(r, LX, y, LW,
-            "On the PS5, open Settings > Network > Connection Status > "
-            "View Connection Status, and look for IP Address.", 3, 0, 34, true) * 34 + 20;
-        ink(r, C_MUTED, 255);
-        draw_text(r, LX, y, "It looks like this:", 3);
-        y += 40;
-        y += draw_code(r, LX, y, 360, "192.168.1.50") + 40;
-        draw_badge(r, LX + 18, y + 10, 18, C_OK, C_BG_BOT, IC_CHECK);
-        ink(r, C_OK, 255);
-        draw_text(r, LX + 56, y, "Registration keys imported", 3);
+            "Choose Import Config on the right. Your PS5 is found on the "
+            "network by itself.");
     } else {
         ink(r, C_TEXT, 255);
         draw_bold(r, LX, y, "Ready to play", 5);
@@ -961,14 +947,14 @@ static void render_setup_screen(SDL_Renderer *r, const char *status,
         y += 52;
         draw_badge(r, LX + 18, y + 10, 18, C_OK, C_BG_BOT, IC_CHECK);
         ink(r, C_MUTED, 255);
-        draw_text(r, LX + 56, y, "PS5 address", 3);
+        draw_text(r, LX + 56, y, "PS5", 3);
         ink(r, C_TEXT, 255);
-        draw_text(r, LX + 420, y, ip ? ip : "?", 3);
+        draw_text(r, LX + 420, y, "Found when you connect", 3);
         y += 76;
         ink(r, C_MUTED, 255);
         wrap_text(r, LX, y, LW,
-            "Choose Connect to start streaming. If wake-up is set up, the PS5 "
-            "wakes from rest mode by itself.", 3, 0, 34, true);
+            "Choose Connect. The app finds your PS5 on the network, wakes it "
+            "from rest mode if needed, and starts streaming.", 3, 0, 34, true);
     }
 
     /* ── Right column: the card with the address and actions ─────────────── */
@@ -978,15 +964,15 @@ static void render_setup_screen(SDL_Renderer *r, const char *status,
 
     int rx = CX + 48, rw = CW - 96;
     int ry = CY + 44;
-    ink(r, C_MUTED, 255);
-    draw_text(r, rx, ry, "PS5 IP address", 3);
-    ry += 40;
-
-    bool ip_box_focused = (focus == 0) || show_keypad;
-    draw_ip_field(r, rx, ry, rw, 112, ip, ip_box_focused, show_keypad);
-    ry += 112 + 36;
 
     if (show_keypad) {
+        /* Manual address entry: only shown while typing one. */
+        ink(r, C_MUTED, 255);
+        draw_text(r, rx, ry, "PS5 address, if it isn't found by itself", 3);
+        ry += 40;
+        draw_ip_field(r, rx, ry, rw, 112, ip, true, true);
+        ry += 112 + 36;
+
         /* ── On-screen numeric keypad ───────────────────────────────────── */
         static const char *KEYS[12] = {
             "1","2","3","4","5","6","7","8","9",".","0","DEL"
@@ -1014,18 +1000,16 @@ static void render_setup_screen(SDL_Renderer *r, const char *status,
         ry += btn_h + 24;
 
         draw_button(r, rx, ry, rw, 80, "Settings", focus == 16, true, C_SURFACE);
-        ry += 80 + 44;
+        ry += 80 + 24;
+
+        /* Fallback for networks where the PS5 can't be found by broadcast. */
+        draw_button(r, rx, ry, rw, 64, "Enter PS5 address manually", focus == 0, true, C_SURFACE);
+        ry += 64 + 44;
 
         /* Contextual guidance */
         const char *guide = NULL;
-        if (step == 1 && !can_import)
-            guide = "Enter the PS5's IP address above, then choose Import Config "
-                    "to load your registration keys.";
-        else if (step == 1)
-            guide = "That address looks right. Once chiaki-ng-Default.ini is on "
-                    "the TV, choose Import Config.";
-        else if (step == 2)
-            guide = "Keys imported. Enter the PS5's IP address above, then choose Connect.";
+        if (step == 1)
+            guide = "Once chiaki-ng-Default.ini is on the TV, choose Import Config.";
         if (guide) {
             ink(r, C_MUTED, 255);
             wrap_text(r, rx, ry, rw, guide, 3, 0, 34, true);
@@ -1059,7 +1043,7 @@ static void render_setup_screen(SDL_Renderer *r, const char *status,
                                          "Red / Back", "Close keypad" };
         draw_hints(r, MARGIN_X, HINT_Y, H, 3);
     } else {
-        static const char *const H[] = { "Arrows", "Move", "OK", "Select / edit IP",
+        static const char *const H[] = { "Arrows", "Move", "OK", "Select",
                                          "Red / Back", "Exit" };
         draw_hints(r, MARGIN_X, HINT_Y, H, 3);
     }
@@ -2116,15 +2100,17 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
         snprintf(ip, sizeof(ip), "%s", cfg->host);
 
     /* Focus mapping:
-     *   Main page:  0=IP field, 13=Import, 14=Connect, 16=Settings
+     *   Main page:  13=Import, 14=Connect, 16=Settings,
+     *               0="Enter PS5 address manually" (opens the keypad)
      *   Keypad:     1..12=digit keys, 15=Done
-     */
-    int  focus   = 0;
+     * The PS5 is normally found on the network when connecting, so an
+     * address is optional. */
+    int  focus   = 13;
     bool editing = false;
     char msg[256] = {0};
 
     /* Start with Connect focused if already ready */
-    if (ui_valid_ipv4(ip) && ui_has_keys(cfg))
+    if (ui_has_keys(cfg))
         focus = 14;
 
     /* No system text input: on webOS it pops up the on-screen keyboard
@@ -2149,8 +2135,8 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
             (cfg && cfg->psn_refresh_token) ? "OK" : "none");
 
         bool has_keys   = ui_has_keys(cfg);
-        bool can_import = ui_valid_ipv4(ip);
-        bool can_connect= ui_valid_ipv4(ip) && has_keys;
+        bool can_import = true;
+        bool can_connect= has_keys;    /* the address is optional */
 
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
@@ -2187,8 +2173,8 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
                             focus = 10; /* "0" key */
                         }
                     } else {
-                        if (focus == 13 || focus == 14) focus = 0;
-                        else if (focus == 16)            focus = 13;
+                        if (focus == 0)                  focus = 16;
+                        else if (focus == 16)            focus = 14;
                     }
                 } else if (sym == SDLK_DOWN) {
                     if (editing) {
@@ -2198,8 +2184,8 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
                             else          focus += 3;
                         }
                     } else {
-                        if (focus == 0)               focus = 13;
-                        else if (focus == 13 || focus == 14) focus = 16;
+                        if (focus == 13 || focus == 14) focus = 16;
+                        else if (focus == 16)            focus = 0;
                     }
                 } else if (sym == SDLK_LEFT) {
                     if (editing) {
@@ -2221,8 +2207,8 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
                     }
                 }
 
-                /* Physical keyboard IP entry */
-                if (focus == 0 || editing) {
+                /* Physical keyboard IP entry (only while the keypad is open) */
+                if (editing) {
                     size_t len = strlen(ip);
                     if (sym == SDLK_BACKSPACE) {
                         if (len > 0) ip[len - 1] = '\0';
@@ -2260,12 +2246,12 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
                     } else if (!editing && focus == 0) {
                         editing = true; focus = 1;
                     } else if (!editing && focus == 13) {
-                        /* Import Config */
-                        if (!ui_valid_ipv4(ip)) {
-                            snprintf(msg, sizeof(msg), "Enter a valid PS5 IP address first.");
+                        /* Import Config (an address is optional) */
+                        if (ip[0] && !ui_valid_ipv4(ip)) {
+                            snprintf(msg, sizeof(msg), "That PS5 address isn't valid. Fix it or clear it.");
                             focus = 0; continue;
                         }
-                        if (!ui_write_host(config_path, ip)) {
+                        if (ip[0] && !ui_write_host(config_path, ip)) {
                             snprintf(msg, sizeof(msg), "Failed to write host to config.json");
                             continue;
                         }
@@ -2288,7 +2274,7 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
                             ui_reload_cfg(cfg, config_path);
                             if (cfg && cfg->host && cfg->host[0])
                                 snprintf(ip, sizeof(ip), "%s", cfg->host);
-                            if (ui_has_keys(cfg) && ui_valid_ipv4(ip))
+                            if (ui_has_keys(cfg))
                                 focus = 14;
                             break;
                         default:
@@ -2303,14 +2289,15 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
                         if (cfg && cfg->host && cfg->host[0])
                             snprintf(ip, sizeof(ip), "%s", cfg->host);
                         snprintf(msg, sizeof(msg), "Settings updated.");
-                        focus = (ui_has_keys(cfg) && ui_valid_ipv4(ip)) ? 14 : 0;
+                        focus = ui_has_keys(cfg) ? 14 : 13;
                     } else if (!editing && focus == 14) {
-                        /* Connect */
-                        if (!ui_valid_ipv4(ip)) {
-                            snprintf(msg, sizeof(msg), "Enter a valid PS5 IP address.");
+                        /* Connect.  No address is fine: the PS5 is found on
+                         * the network. */
+                        if (ip[0] && !ui_valid_ipv4(ip)) {
+                            snprintf(msg, sizeof(msg), "That PS5 address isn't valid. Fix it or clear it.");
                             focus = 0; continue;
                         }
-                        if (!ui_write_host(config_path, ip)) {
+                        if (ip[0] && !ui_write_host(config_path, ip)) {
                             snprintf(msg, sizeof(msg), "Failed to save host to config.json");
                             continue;
                         }
@@ -2324,7 +2311,7 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
                 }
 
             } else if (ev.type == SDL_TEXTINPUT) {
-                if (focus == 0 || editing) {
+                if (editing) {
                     for (const char *p = ev.text.text; *p; p++) {
                         char c = *p;
                         if (!(isdigit((unsigned char)c) || c == '.')) continue;
