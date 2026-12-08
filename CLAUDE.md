@@ -132,8 +132,22 @@ probing has to happen inside the app.
     before a freeze (relative to the last input report), and whether the
     controller still answers a feature request afterwards. Driven by the
     remote; the controller doesn't move the menus while the screen is open.
-    Finding so far (Dec 2026): a rumble burst in Rocket League froze the
-    controller (input stops, Bluetooth link stays, no write errors).
+    **Results (7 Dec 2026, TV kernel 4.4.84, MediaTek btmtk_usb):**
+    - No report ever had a visible effect: no light bar colour, no rumble,
+      at any rate, in any layout. Writes "succeed" in 0-1 ms. The feature
+      reads 0x20/0x05 work and switch the pad to full reports.
+    - Reports close together kill the controller: 60/s froze it within
+      about a second; two reports 1 ms apart (the test's last report and
+      its "motors off" report) froze it right after tests that had passed
+      at 1/s and 4/s. Afterwards it doesn't answer a feature request
+      either (EIO after 5 s), so the link to it is dead until it is turned
+      off and on. 1/s and 4/s on their own survived 30 s.
+    - Likely cause: the TV's Bluetooth stack mangles or drops the 78-byte
+      output reports (no effect) and chokes when they come fast. Not
+      fixable from the app as far as we know. Keep "DualSense Effects" off.
+    - Known test-screen quirk: the "motors off" report is sent 1 ms after
+      the last test report, which itself freezes the pad; the "same
+      strength" and "old firmware" runs started on an already frozen pad.
 
 **First thing to do:** install `f756c7d`, check the checklist against a
 wrong saved IP and a sleeping PS5, then retest DualSense effects with the
