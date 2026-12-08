@@ -159,14 +159,13 @@ Linux `drivers/hid/hid-playstation.c`, SDL `SDL_hidapi_ps5.c`. Writing a
 the TV's generic HID driver can't parse, so evdev goes quiet and input must
 come from hidraw.
 
-## Wanted later: 5.1 surround
+## 5.1 surround: not possible (checked Dec 2026)
 
-Danny would like 5.1 (or whatever the TV can output). chiaki-ng already asks
-for it: the LaunchSpec in the log says `"audioChannels":"5.1"`. Not yet known
-what the PS5 actually sends: `src/audio.c` logs the header
-(`[AUDIO/SS4S] Header: ... ch=`) only at log level info or above. Next steps:
-log that line always, check the channel count, then check SS4S/NDL multichannel
-output and Opus multistream decoding.
+The LaunchSpec asks for `"audioChannels":"5.1"`, but the PS5 sends stereo
+(log: `[AUDIO] Stream from the PS5: 2 channels, 48000 Hz`). chiaki-ng's own
+decoder (`opus_decoder_create`) only handles 1-2 channels too. SS4S's webOS
+module could play 6/8-channel Opus multistream if a source ever sent it.
+Only option for Danny: the TV's own virtual surround / sound mode.
 
 ## Other notes and known issues
 

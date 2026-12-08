@@ -36,7 +36,7 @@ static void audio_header_cb(ChiakiAudioHeader *header, void *user)
     // Always logged: shows whether the PS5 sends stereo or surround (the
     // launch request asks for "5.1").
     app_log_always("[AUDIO] Stream from the PS5: %u channels, %u Hz, %u bits, %u samples per frame\n",
-            header->rate, header->channels, header->bits, header->frame_size);
+            header->channels, header->rate, header->bits, header->frame_size);
 
     ctx->channels = header->channels;  /* kept for reference / future use */
 
