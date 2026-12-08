@@ -56,6 +56,48 @@ bool input_ds_take_notice(InputContext *ctx);
 // End of a stream: loosen the triggers, stop the motors, reset intensities.
 void input_ds_reset(InputContext *ctx);
 
+// ── Rumble test (Settings > DualSense Rumble Test) ─────────────────────────
+// Sends test patterns straight to the DualSense, outside a stream, and
+// watches whether the controller keeps sending input.  Works whatever the
+// "DualSense Effects" setting says.  Every step is logged as "[RTEST]".
+typedef enum {
+    DS_TEST_IDLE,      // nothing run yet
+    DS_TEST_RUNNING,
+    DS_TEST_PASSED,    // ran its full time and the controller kept talking
+    DS_TEST_SILENT,    // the controller stopped sending input
+    DS_TEST_NO_FULL,   // the controller never switched to full reports
+    DS_TEST_STOPPED,   // stopped by the user
+    DS_TEST_NO_PAD,    // no DualSense raw HID node open
+} DsTestResult;
+
+typedef struct {
+    bool     present;          // a DualSense hidraw node is open
+    char     path[32];
+    bool     full_mode;        // full (0x31) reports arriving
+    unsigned full, simple;     // raw input reports received
+    unsigned writes, write_errors;
+    long     slowest_write_ms;
+    long     ms_since_full;    // -1: none yet
+    int      test;             // index of the test (last or running), -1 = none
+    DsTestResult result;
+    long     elapsed_ms;       // of the test (frozen when it ends)
+    unsigned test_writes;
+    long     fail_ms;          // when it went silent, from the test start
+    char     probe[96];        // what the controller said when asked after it went silent
+    uint32_t buttons;          // live controller state
+    int16_t  lx, ly;
+} DsTestStatus;
+
+int         input_ds_test_count(void);
+const char *input_ds_test_name(int i);
+// While the test screen is open the controller doesn't drive the menus
+// (the remote does), so pressing buttons only shows up as live input.
+// Closing it stops a running test.
+void        input_ds_test_open(InputContext *ctx, bool open);
+void        input_ds_test_start(InputContext *ctx, int i);
+void        input_ds_test_stop(InputContext *ctx);
+void        input_ds_test_status(InputContext *ctx, DsTestStatus *out);
+
 // Handle SDL keyboard events from the TV remote only.
 // Gamepad buttons/axes are handled internally via direct evdev + EVIOCGRAB.
 void input_handle_event(SDL_Event *ev, InputContext *ctx, ChiakiSession *session);

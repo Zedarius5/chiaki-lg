@@ -10,6 +10,7 @@
 #include <ctype.h>
 
 #include "config_import.h"
+#include "input.h"
 
 /* ── Layout ──────────────────────────────────────────────────────────────────
  * Two-panel layout:
@@ -753,6 +754,7 @@ typedef enum {
     SET_WAKE_ON_START,
     SET_SLEEP_ON_EXIT,
     SET_DS_EFFECTS,       /* DEVELOPER group */
+    SET_DS_TEST,
     SET_LOG_LEVEL,
     SET_RETURN,
     SET_COUNT
@@ -973,6 +975,10 @@ static void ui_render_settings_screen(SDL_Renderer *r,
      * in config.json but no longer shown. */
     ui_draw_option_row(r, rx, ry, rw, ROW_H, "DualSense Effects (beta)",
                        (cfg && cfg->dualsense_effects) ? "On" : "Off", focus == SET_DS_EFFECTS);
+    ry += ROW_H + ROW_GAP;
+
+    ui_draw_option_row(r, rx, ry, rw, ROW_H, "DualSense Rumble Test", "Open",
+                       focus == SET_DS_TEST);
     ry += ROW_H + ROW_GAP;
 
     ui_draw_option_row(r, rx, ry, rw, ROW_H, "Log Level",
@@ -1418,6 +1424,215 @@ static void ui_apply_settings_indices(AppConfig *cfg,
  * Settings event loop
  * ══════════════════════════════════════════════════════════════════════════ */
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * DualSense rumble test (Settings > DualSense Rumble Test)
+ * Sends test patterns to the controller and shows, live, whether it keeps
+ * sending input.  Driven by the TV remote: the controller may stop working.
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+static InputContext *g_ui_input = NULL;
+
+void ui_set_input(InputContext *ctx)
+{
+    g_ui_input = ctx;
+}
+
+static void ui_render_rumble_test(SDL_Renderer *r, int focus, const DsTestStatus *st,
+                                  unsigned rate)
+{
+    char buf[160];
+
+    set_color(r, COL_BG);
+    fill_rect(r, 0, 0, SCREEN_W, SCREEN_H);
+    set_color(r, COL_PANEL);
+    fill_rect(r, 0, HDR_Y, SCREEN_W, HDR_H);
+    set_color(r, COL_ACCENT);
+    fill_rect(r, 0, HDR_Y, 8, HDR_H);
+    set_color(r, COL_TEXT);
+    draw_text(r, 36, HDR_Y + 10, "CHIAKI", 4);
+    set_color(r, COL_TEXT_DIM);
+    draw_text(r, 36, HDR_Y + 50, "DualSense Rumble Test", 2);
+
+    /* Left: the tests */
+    const int LX = 60, LW = 800, Y0 = CONTENT_Y;
+    set_color(r, COL_PANEL);
+    fill_rounded_rect(r, LX, Y0, LW, CONTENT_H, 14);
+    set_color(r, COL_TEXT);
+    draw_text(r, LX + 30, Y0 + 22, "Tests", 3);
+    int ry = Y0 + 70;
+    for (int i = 0; i < input_ds_test_count(); i++) {
+        const char *v = NULL;
+        if (st->test == i) {
+            switch (st->result) {
+            case DS_TEST_RUNNING: v = "Running"; break;
+            case DS_TEST_PASSED:  v = "Passed";  break;
+            case DS_TEST_SILENT:  v = "FROZE";   break;
+            case DS_TEST_NO_FULL: v = "No input"; break;
+            case DS_TEST_STOPPED: v = "Stopped"; break;
+            case DS_TEST_NO_PAD:  v = "No pad";  break;
+            default: break;
+            }
+        }
+        ui_draw_option_row(r, LX + 30, ry, LW - 60, 50, input_ds_test_name(i), v, focus == i);
+        ry += 58;
+    }
+
+    /* Right: live status */
+    const int RX = LX + LW + 40, RW = SCREEN_W - RX - 60;
+    set_color(r, COL_ELEVATED);
+    fill_rounded_rect(r, RX, Y0, RW, CONTENT_H, 14);
+    int x = RX + 30, y = Y0 + 22;
+    set_color(r, COL_TEXT);
+    draw_text(r, x, y, "Controller", 3);
+    y += 50;
+
+    if (!st->present) {
+        set_color(r, COL_ERROR);
+        draw_text(r, x, y, "No DualSense found.", 2); y += 26;
+        set_color(r, COL_TEXT_DIM);
+        draw_text(r, x, y, "Press the PS button to connect it.", 2); y += 40;
+    } else {
+        set_color(r, COL_TEXT_DIM);
+        snprintf(buf, sizeof(buf), "%s, %s reports", st->path,
+                 st->full_mode ? "full" : "simple");
+        draw_text(r, x, y, buf, 2); y += 34;
+
+        if (rate > 0) set_color(r, COL_SUCCESS); else set_color(r, COL_ERROR);
+        snprintf(buf, sizeof(buf), "Input: %u reports per second", rate);
+        draw_text(r, x, y, buf, 3); y += 40;
+        set_color(r, COL_TEXT_DIM);
+        snprintf(buf, sizeof(buf), "Stick %6d %6d   Buttons %08x",
+                 st->lx, st->ly, (unsigned)st->buttons);
+        draw_text(r, x, y, buf, 2); y += 26;
+        set_color(r, COL_TEXT_FAINT);
+        draw_text(r, x, y, "Move a stick or press a button to check input.", 2); y += 46;
+    }
+
+    set_color(r, COL_BORDER_DIM);
+    hline(r, x, y, RW - 60); y += 20;
+
+    if (st->test >= 0) {
+        set_color(r, COL_TEXT);
+        draw_text(r, x, y, input_ds_test_name(st->test), 2); y += 30;
+        set_color(r, COL_TEXT_DIM);
+        snprintf(buf, sizeof(buf), "%ld.%ld s, %u reports sent", st->elapsed_ms / 1000,
+                 (st->elapsed_ms % 1000) / 100, st->test_writes);
+        draw_text(r, x, y, buf, 2); y += 40;
+
+        const char *title = NULL, *line1 = NULL, *line2 = NULL;
+        bool bad = false;
+        switch (st->result) {
+        case DS_TEST_RUNNING:
+            set_color(r, COL_ACCENT);
+            draw_text(r, x, y, "Running... watch the input line.", 3);
+            break;
+        case DS_TEST_PASSED:
+            title = "PASSED";
+            line1 = "The controller kept sending input.";
+            break;
+        case DS_TEST_STOPPED:
+            title = "STOPPED";
+            line1 = "Stopped by you; the controller was still fine.";
+            break;
+        case DS_TEST_SILENT:
+            bad = true;
+            title = "CONTROLLER FROZE";
+            snprintf(buf, sizeof(buf), "It stopped sending input %ld.%ld s in.",
+                     st->fail_ms / 1000, (st->fail_ms % 1000) / 100);
+            line1 = buf;
+            line2 = st->probe[0] ? st->probe : "Asking the controller...";
+            break;
+        case DS_TEST_NO_FULL:
+            bad = true;
+            title = "NO FULL REPORTS";
+            line1 = "The controller didn't switch to full reports.";
+            break;
+        case DS_TEST_NO_PAD:
+            bad = true;
+            title = "NO CONTROLLER";
+            line1 = "Connect the DualSense first.";
+            break;
+        default: break;
+        }
+        if (title) {
+            if (bad) set_color(r, COL_ERROR); else set_color(r, COL_SUCCESS);
+            draw_text(r, x, y, title, 3); y += 40;
+            set_color(r, COL_TEXT_DIM);
+            if (line1) { draw_text(r, x, y, line1, 2); y += 26; }
+            if (line2) { draw_text(r, x, y, line2, 2); y += 26; }
+            if (bad) {
+                y += 14;
+                set_color(r, COL_WARNING);
+                draw_text(r, x, y, "Hold PS for 10 s to turn the controller off,", 2); y += 26;
+                draw_text(r, x, y, "press PS to reconnect, then run the next test.", 2); y += 26;
+            }
+        }
+    } else {
+        set_color(r, COL_TEXT_DIM);
+        draw_text(r, x, y, "Pick a test and press OK.", 2); y += 26;
+        draw_text(r, x, y, "Each runs 30 s or until the controller freezes.", 2); y += 26;
+        draw_text(r, x, y, "Results are logged as [RTEST] in /tmp/chiaki.log.", 2);
+    }
+
+    set_color(r, COL_TEXT_FAINT);
+    snprintf(buf, sizeof(buf), "All tests: %u reports sent, %u failed, slowest %ld ms",
+             st->writes, st->write_errors, st->slowest_write_ms);
+    draw_text(r, x, Y0 + CONTENT_H - 40, buf, 2);
+
+    set_color(r, COL_PANEL);
+    fill_rect(r, 0, FOOTER_Y, SCREEN_W, FOOTER_H);
+    set_color(r, COL_TEXT_FAINT);
+    draw_text_centered(r, SCREEN_W / 2, FOOTER_Y + (FOOTER_H - 14) / 2,
+        "Use the TV remote:  UP/DOWN: Choose test   OK: Start / stop   BACK: Return", 2);
+}
+
+static void ui_run_rumble_test(SDL_Renderer *renderer)
+{
+    InputContext *in = g_ui_input;
+    input_ds_test_open(in, true);
+    int focus = 0;
+    DsTestStatus st;
+    input_ds_test_status(in, &st);
+    unsigned last_count = st.full + st.simple, rate = 0;
+    Uint32 last_tick = SDL_GetTicks();
+
+    for (;;) {
+        SDL_Event ev;
+        bool quit = false;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) { quit = true; break; }
+            if (ev.type != SDL_KEYDOWN) continue;
+            SDL_Keycode sym = ev.key.keysym.sym;
+            if (ui_is_back_key(&ev.key.keysym) || sym == WEBOS_KEY_RED) { quit = true; break; }
+            if (sym == SDLK_UP && focus > 0) focus--;
+            else if (sym == SDLK_DOWN && focus < input_ds_test_count() - 1) focus++;
+            else if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER) {
+                input_ds_test_status(in, &st);
+                if (st.result == DS_TEST_RUNNING) input_ds_test_stop(in);
+                else input_ds_test_start(in, focus);
+            }
+        }
+        if (quit) break;
+
+        input_ds_test_status(in, &st);
+        Uint32 now = SDL_GetTicks();
+        if (now - last_tick >= 1000) {
+            unsigned count = st.full + st.simple;
+            rate = count >= last_count ? (unsigned)((count - last_count) * 1000u / (now - last_tick)) : 0;
+            last_count = count;
+            last_tick = now;
+        }
+        ui_render_rumble_test(renderer, focus, &st, rate);
+        SDL_RenderPresent(renderer);
+        SDL_Delay(16);
+    }
+
+    input_ds_test_open(in, false);
+    SDL_Delay(150);
+    SDL_PumpEvents();
+    { SDL_Event d; while (SDL_PollEvent(&d)) {} }
+}
+
 static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg,
                              const char *config_path)
 {
@@ -1456,6 +1671,7 @@ static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg,
                     else if (focus == SET_LOG_LEVEL)    { log_idx   = (log_idx   + (fwd?1:-1) + 6) % 6; changed = true; }
                     else if (focus == SET_PS5)          { cfg->ps5         = !cfg->ps5;         changed = true; }
                     else if (focus == SET_DS_EFFECTS)   { cfg->dualsense_effects = !cfg->dualsense_effects; changed = true; }
+                    else if (focus == SET_DS_TEST)      { if (fwd) ui_run_rumble_test(renderer); continue; }
                     else if (focus == SET_WAKE_ON_START){ cfg->wakeup      = !cfg->wakeup;      changed = true; }
                     else if (focus == SET_SLEEP_ON_EXIT){ cfg->sleep_on_exit = !cfg->sleep_on_exit; changed = true; }
                     else if (focus == SET_RETURN)       { wants_exit = true; continue; }

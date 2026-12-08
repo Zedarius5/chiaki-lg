@@ -4,6 +4,7 @@
 #include <SDL2/SDL.h>
 #include <chiaki/log.h>
 #include "config.h"
+#include "input.h"
 
 typedef enum {
     UI_RESULT_CONNECT,      // user chose to connect
@@ -42,6 +43,9 @@ typedef struct {
 // call SDL_RenderPresent().
 void ui_render_steps(SDL_Renderer *r, const char *title, const UiStep *steps,
                      int count, const char *footer);
+
+// The input context, for the DualSense rumble test in Settings.
+void ui_set_input(InputContext *ctx);
 
 // Save the PS5's address to config.json ("host").
 bool ui_write_host(const char *config_path, const char *host);

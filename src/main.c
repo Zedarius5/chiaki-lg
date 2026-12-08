@@ -1714,6 +1714,7 @@ int main(int argc, char *argv[])
     // arrow / Enter / Escape keys whenever no stream is running.
     InputContext *input_ctx = input_init();
     g_input_ctx = input_ctx;
+    ui_set_input(input_ctx);
 
     // ── Launcher UI (shown on every launch) ───────────────────────────────
 
@@ -2212,6 +2213,7 @@ cleanup_session_ctx:
 cleanup_sdl:
     input_fini(input_ctx);
     g_input_ctx = NULL;
+    ui_set_input(NULL);
     SDL_DestroyRenderer(g_renderer);
     SDL_DestroyWindow(g_window);
     SDL_Quit();

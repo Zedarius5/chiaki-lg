@@ -124,6 +124,17 @@ probing has to happen inside the app.
     Remote Play ready, Log in, Receive video, each with a real status. Every
     change is logged as `[CONNECT]`.
 
+12. **Rumble test** (Settings > DualSense Rumble Test, `ui_run_rumble_test()` in
+    `ui.c`, `DS_TESTS` in `input.c`): runs one pattern at a time (light bar,
+    one rumble, rumble at 1/4/16/60 per second, same strength, Linux-driver
+    layout without the 0x40 intensity flag, old-firmware layout) for 30 s or
+    until the controller goes silent. Logs `[RTEST]`, the last 8 reports sent
+    before a freeze (relative to the last input report), and whether the
+    controller still answers a feature request afterwards. Driven by the
+    remote; the controller doesn't move the menus while the screen is open.
+    Finding so far (Dec 2026): a rumble burst in Rocket League froze the
+    controller (input stops, Bluetooth link stays, no write errors).
+
 **First thing to do:** install `f756c7d`, check the checklist against a
 wrong saved IP and a sleeping PS5, then retest DualSense effects with the
 setting on and read the `[DS]` lines.

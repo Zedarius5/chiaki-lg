@@ -183,6 +183,26 @@ typedef struct {
     unsigned haptic_frames;
     bool     haptic_on;
     struct timespec haptic_tick;
+
+    // Rumble test (Settings > DualSense Rumble Test), see ds_test_report().
+    int      test;              // running or last test, -1 = none
+    DsTestResult test_result;
+    bool     test_screen;       // test screen open: controller doesn't drive menus
+    int      test_step;         // reports the test has sent
+    unsigned test_writes;
+    struct timespec test_start, test_next, test_end;
+    long     test_fail_ms;
+    bool     test_off;          // send "motors off" once the test has ended
+    bool     test_probe;        // ask the controller something after it went silent
+    char     test_probe_msg[96];
+
+    // Full reports stopped (reader thread), to log it if they come back.
+    bool     stalled;
+    struct timespec stalled_at;
+
+    // The last effects reports sent, logged when the controller goes silent.
+    struct { struct timespec t; uint8_t f0, f1, f2, left, right; } recent[8];
+    unsigned recent_n;
 } DsState;
 
 struct InputContext {
@@ -505,7 +525,7 @@ static void deliver_state(InputContext *ctx, ChiakiControllerState *snap)
         return;
     ctx->press_count++;
 
-    if (session)
+    if (session || ctx->ds.test_screen)   // the test screen is driven by the remote
         return;
     if (pressed & CHIAKI_CONTROLLER_BUTTON_DPAD_UP)    push_menu_key(SDLK_UP);
     if (pressed & CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN)  push_menu_key(SDLK_DOWN);
@@ -625,6 +645,100 @@ static bool ds_take_report(DsState *ds, uint8_t report[DS_BT_REPORT_SIZE])
     return true;
 }
 
+// ── Rumble test ───────────────────────────────────────────────────────────────
+// Each test sends one kind of report at a fixed rate for a while, so a log
+// shows which ones make the controller go silent: the rate, the rumble
+// itself, or the exact report layout.
+enum { DS_K_LED, DS_K_ONCE, DS_K_VARY, DS_K_SAME, DS_K_LINUX, DS_K_V1 };
+typedef struct { const char *name; int period_ms; int kind; int run_ms; } DsTestDef;
+static const DsTestDef DS_TESTS[] = {
+    { "Light bar only, 4 per second",          250, DS_K_LED,   30000 },
+    { "One short rumble",                      300, DS_K_ONCE,   5000 },
+    { "Rumble, 1 change per second",          1000, DS_K_VARY,  30000 },
+    { "Rumble, 4 changes per second",          250, DS_K_VARY,  30000 },
+    { "Rumble, 16 changes per second",          60, DS_K_VARY,  30000 },
+    { "Rumble, same strength, 4 per second",   250, DS_K_SAME,  30000 },
+    { "Rumble, Linux driver layout, 4/sec",    250, DS_K_LINUX, 30000 },
+    { "Rumble, old firmware layout, 4/sec",    250, DS_K_V1,    30000 },
+    { "Rumble stress, 60 per second",           16, DS_K_VARY,  30000 },
+};
+#define DS_TEST_COUNT ((int)(sizeof(DS_TESTS) / sizeof(DS_TESTS[0])))
+
+// The test's report number `step`, or the "stop" report when `off`.  Returns
+// false when there is nothing (more) to send.  Called with ds->mutex held.
+static bool ds_test_report(DsState *ds, int step, bool off, uint8_t report[DS_BT_REPORT_SIZE])
+{
+    const DsTestDef *t = &DS_TESTS[ds->test];
+    uint8_t fx[DS_COMMON_SIZE];
+    memset(fx, 0, sizeof(fx));
+
+    if (t->kind == DS_K_LED) {
+        static const uint8_t RGB[3][3] = { {255, 0, 0}, {0, 255, 0}, {0, 0, 255} };
+        if (off) return false;
+        if (!ds->led_setup) {
+            fx[DS_FX_FLAG2] |= 0x02;
+            fx[41] = 0x02;
+            ds->led_setup = true;
+        }
+        fx[DS_FX_FLAG1] |= 0x04;
+        fx[DS_FX_LED_RED]   = RGB[step % 3][0];
+        fx[DS_FX_LED_GREEN] = RGB[step % 3][1];
+        fx[DS_FX_LED_BLUE]  = RGB[step % 3][2];
+    } else {
+        uint8_t level;
+        if (off)                         level = 0;
+        else if (t->kind == DS_K_ONCE) { if (step >= 2) return false;
+                                         level = step == 0 ? 0xC0 : 0; }
+        else if (t->kind == DS_K_SAME)   level = 0x80;
+        else                             level = (step & 1) ? 0x60 : 0xC0;
+
+        if (t->kind == DS_K_V1) {
+            fx[DS_FX_FLAG0] |= 0x01 | 0x02;      // original "compatible vibration"
+        } else {
+            fx[DS_FX_FLAG0] |= 0x02;
+            fx[DS_FX_FLAG2] |= 0x04;             // "compatible vibration v2"
+        }
+        fx[DS_FX_MOTOR_LEFT] = fx[DS_FX_MOTOR_RIGHT] = level;
+        // What the app normally sends on top of the Linux driver's report:
+        // the motor power ("intensity") byte and its valid flag.
+        if (t->kind != DS_K_LINUX) {
+            fx[DS_FX_FLAG1] |= 0x40;
+            fx[DS_FX_INTENSITY] = 0x00;
+        }
+    }
+    ds_build_bt_output(report, ds->seq++, fx);
+    return true;
+}
+
+static long ms_between(const struct timespec *a, const struct timespec *b)
+{
+    return (b->tv_sec - a->tv_sec) * 1000L + (b->tv_nsec - a->tv_nsec) / 1000000L;
+}
+
+// After the controller went silent: does it still answer over Bluetooth?
+// (A feature request is a round trip, unlike input reports.)  Writer thread.
+static void ds_test_probe(DsState *ds, int fd)
+{
+    uint8_t buf[64];
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0x05;
+    struct timespec t0;
+    get_monotonic(&t0);
+    int r = ioctl(fd, HIDIOCGFEATURE(41), buf);
+    int err = errno;
+    long took = ms_elapsed(&t0);
+    char msg[96];
+    if (r > 0)
+        snprintf(msg, sizeof(msg), "Still answers requests (%d bytes in %ld ms)", r, took);
+    else
+        snprintf(msg, sizeof(msg), "No answer to a request (%s, %ld ms)",
+                 r < 0 ? strerror(err) : "empty", took);
+    app_log_always("[RTEST] After going silent: %s\n", msg);
+    pthread_mutex_lock(&ds->mutex);
+    snprintf(ds->test_probe_msg, sizeof(ds->test_probe_msg), "%s", msg);
+    pthread_mutex_unlock(&ds->mutex);
+}
+
 static void ds_write_report(DsState *ds, int wfd, const uint8_t *report)
 {
     struct timespec t0;
@@ -634,6 +748,16 @@ static void ds_write_report(DsState *ds, int wfd, const uint8_t *report)
     long took = ms_elapsed(&t0);
 
     pthread_mutex_lock(&ds->mutex);
+    {
+        unsigned k = ds->recent_n++ % 8;
+        const uint8_t *fx = report + 3;
+        ds->recent[k].t     = t0;
+        ds->recent[k].f0    = fx[DS_FX_FLAG0];
+        ds->recent[k].f1    = fx[DS_FX_FLAG1];
+        ds->recent[k].f2    = fx[DS_FX_FLAG2];
+        ds->recent[k].left  = fx[DS_FX_MOTOR_LEFT];
+        ds->recent[k].right = fx[DS_FX_MOTOR_RIGHT];
+    }
     if (took > ds->slowest_write_ms)
         ds->slowest_write_ms = took;
     if (took >= 50)
@@ -722,6 +846,67 @@ static void *ds_writer(void *arg)
             pthread_mutex_lock(&ds->mutex);
             continue;
         }
+        // Rumble test: its own reports, whatever the setting says.
+        if (ds->test >= 0 && ds->wfd >= 0 &&
+            (ds->test_result == DS_TEST_RUNNING || ds->test_off || ds->test_probe)) {
+            int wfd = ds->wfd;
+            uint8_t report[DS_BT_REPORT_SIZE];
+            if (ds->test_probe) {
+                ds->test_probe = false;
+                pthread_mutex_unlock(&ds->mutex);
+                ds_test_probe(ds, wfd);
+                pthread_mutex_lock(&ds->mutex);
+                continue;
+            }
+            if (ds->test_result != DS_TEST_RUNNING) {   // ended: stop the motors
+                ds->test_off = false;
+                if (ds_test_report(ds, 0, true, report)) {
+                    pthread_mutex_unlock(&ds->mutex);
+                    ds_write_report(ds, wfd, report);
+                    pthread_mutex_lock(&ds->mutex);
+                }
+                continue;
+            }
+            if (!ds->activated) {
+                ds->activated = true;
+                pthread_mutex_unlock(&ds->mutex);
+                ds_activate(ds, wfd);
+                pthread_mutex_lock(&ds->mutex);
+                continue;
+            }
+            struct timespec now;
+            get_monotonic(&now);
+            long wait = ms_between(&now, &ds->test_next);
+            if (wait <= 0) {
+                if (ds_test_report(ds, ds->test_step, false, report)) {
+                    ds->test_step++;
+                    ds->test_writes++;
+                    long period = DS_TESTS[ds->test].period_ms;
+                    long ns = ds->test_next.tv_nsec + period * 1000000L;
+                    ds->test_next.tv_sec += ns / 1000000000L;
+                    ds->test_next.tv_nsec = ns % 1000000000L;
+                    if (ms_between(&now, &ds->test_next) <= 0) {   // fell behind
+                        ds->test_next = now;
+                    }
+                    pthread_mutex_unlock(&ds->mutex);
+                    ds_write_report(ds, wfd, report);
+                    pthread_mutex_lock(&ds->mutex);
+                    continue;
+                }
+                wait = 100;   // nothing more to send; the watchdog ends the test
+            }
+            if (wait > 100) wait = 100;
+            struct timespec until;
+            clock_gettime(CLOCK_MONOTONIC, &until);
+            until.tv_nsec += wait * 1000000L;
+            if (until.tv_nsec >= 1000000000L) {
+                until.tv_sec++;
+                until.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&ds->cond, &ds->mutex, &until);
+            continue;
+        }
+
         if (ds->disabled || !ds->allowed)
             ds_drop_pending(ds);
 
@@ -778,6 +963,13 @@ static void ds_close(InputContext *ctx, const char *why)
     ds->fd = -1;          // the writer closes its copy
     ds->enhanced = false;
     ds_drop_pending(ds);
+    if (ds->test >= 0 && ds->test_result == DS_TEST_RUNNING) {
+        ds->test_result = DS_TEST_SILENT;
+        get_monotonic(&ds->test_end);
+        ds->test_fail_ms = ms_between(&ds->test_start, &ds->test_end);
+        snprintf(ds->test_probe_msg, sizeof(ds->test_probe_msg),
+                 "Controller disconnected (%s)", why);
+    }
     pthread_mutex_unlock(&ds->mutex);
     close(fd);
     ds_signal(ctx);
@@ -832,6 +1024,11 @@ static void ds_read_input(InputContext *ctx)
             continue;
         }
         ds->hid_full++;
+        if (ds->stalled) {
+            ds->stalled = false;
+            app_log_always("[DS] Full input reports came back %ld ms after they stopped\n",
+                           ms_elapsed(&ds->stalled_at));
+        }
         get_monotonic(&ds->last_full);
         if (!ds->enhanced) {
             ds->enhanced = true;
@@ -854,23 +1051,41 @@ static void ds_read_input(InputContext *ctx)
     }
 }
 
-// Reader thread, every loop: the safety cut-off and periodic statistics.
+// Reader thread, every loop: the safety cut-off, the rumble test's clock and
+// periodic statistics.
 static void ds_watchdog(InputContext *ctx)
 {
     DsState *ds = &ctx->ds;
     // Decide under the mutex, log after releasing it.
-    bool cut = false, stalled = false, stats = false;
+    bool cut = false, stalled = false, stats = false, passed = false;
     long since = 0, silent = 0;
     unsigned writes = 0;
+    int testing = -1;
     DsState snap;
     pthread_mutex_lock(&ds->mutex);
+    bool running = ds->test >= 0 && ds->test_result == DS_TEST_RUNNING;
+    if (running) testing = ds->test;
+    if (running && ms_elapsed(&ds->test_start) >= DS_TESTS[ds->test].run_ms) {
+        ds->test_result = DS_TEST_PASSED;
+        get_monotonic(&ds->test_end);
+        ds->test_off = true;
+        passed = true;
+        writes = ds->test_writes;
+        running = false;
+    }
     if (ds->fd >= 0 && ds->written) {
         since = ms_elapsed(&ds->first_write);
         if (!ds->enhanced && !ds->disabled && since >= DS_ENHANCED_TIMEOUT_MS) {
             ds->disabled = true;
-            ds->notice = true;
             ds_drop_pending(ds);
             cut = true;
+            if (running) {
+                ds->test_result = DS_TEST_NO_FULL;
+                get_monotonic(&ds->test_end);
+                ds->test_fail_ms = ms_between(&ds->test_start, &ds->test_end);
+            } else {
+                ds->notice = true;
+            }
         }
         // Full reports were flowing and stopped: on this TV that happens
         // after a burst of rumble reports, and the controller only recovers
@@ -878,28 +1093,67 @@ static void ds_watchdog(InputContext *ctx)
         if (ds->enhanced && !ds->disabled &&
             (silent = ms_elapsed(&ds->last_full)) >= DS_STALL_MS) {
             ds->disabled = true;
-            ds->notice = true;
             ds_drop_pending(ds);
             ds->enhanced = false;   // accept evdev again, in case it comes back
+            ds->stalled = true;
+            ds->stalled_at = ds->last_full;
             stalled = true;
             writes = ds->writes;
+            snap = *ds;             // for the list of recent writes
+            if (running) {
+                ds->test_result = DS_TEST_SILENT;
+                get_monotonic(&ds->test_end);
+                // When it went quiet, not when we noticed.
+                ds->test_fail_ms = ms_between(&ds->test_start, &ds->last_full);
+                ds->test_probe = true;
+                ds->test_off = true;
+                writes = ds->test_writes;
+            } else {
+                ds->notice = true;
+            }
         }
         long every = since < 30000 ? 3000 : 15000;
         if (ms_elapsed(&ds->last_stats) >= every) {
             get_monotonic(&ds->last_stats);
             stats = true;
-            snap = *ds;
+            if (!stalled) snap = *ds;
         }
     }
     pthread_mutex_unlock(&ds->mutex);
+    if (passed || stalled || cut)
+        ds_signal(ctx);
 
+    if (passed)
+        app_log_always("[RTEST] PASSED \"%s\": controller kept sending input through "
+                       "%u reports\n", DS_TESTS[testing].name, writes);
     if (cut)
         app_log_always("[DS] No full input reports %ld ms after the first effects "
                        "report - rumble and triggers OFF for this run. If the "
-                       "controller stopped responding, turn it off and on.\n", since);
-    if (stalled)
+                       "controller stopped responding, turn it off and on.%s\n", since,
+                       testing >= 0 ? " [RTEST] test ended" : "");
+    if (stalled) {
+        if (testing >= 0)
+            app_log_always("[RTEST] FAILED \"%s\": controller went silent after %u test "
+                           "reports\n", DS_TESTS[testing].name, writes);
         app_log_always("[DS] Controller stopped sending input %ld ms ago, after %u effects "
                        "reports - effects OFF for this run\n", silent, writes);
+        // The last reports before the silence, oldest first, with their time
+        // relative to the last input report (negative = before it).
+        char list[512];
+        size_t used = 0;
+        list[0] = '\0';
+        unsigned n = snap.recent_n < 8 ? snap.recent_n : 8;
+        for (unsigned i = 0; i < n && used < sizeof(list) - 1; i++) {
+            unsigned k = (snap.recent_n - n + i) % 8;
+            used += (size_t)snprintf(list + used, sizeof(list) - used,
+                                     "%s%+ldms L=%02x R=%02x f=%02x/%02x/%02x",
+                                     i ? ", " : "",
+                                     ms_between(&snap.last_full, &snap.recent[k].t),
+                                     snap.recent[k].left, snap.recent[k].right,
+                                     snap.recent[k].f0, snap.recent[k].f1, snap.recent[k].f2);
+        }
+        app_log_always("[DS] Last reports sent before the silence: %s\n", n ? list : "none");
+    }
     if (stats)
         app_log_always("[DS] Stats after %ld ms: evdev events=%u, raw simple=%u, "
                        "raw full=%u, bad=%u, writes=%u, write errors=%u, slowest write=%ld ms, "
@@ -1368,6 +1622,7 @@ InputContext *input_init(void)
         ctx->pads[i].fd = -1;
 
     ctx->ds.fd = ctx->ds.wfd = -1;
+    ctx->ds.test = -1;
     pthread_mutex_init(&ctx->ds.mutex, NULL);
     pthread_condattr_t ca;
     pthread_condattr_init(&ca);
@@ -1632,6 +1887,119 @@ void input_ds_reset(InputContext *ctx)
     ds->rumble_intensity = 0x00;
     pthread_mutex_unlock(&ds->mutex);
     ds_signal(ctx);
+}
+
+// ── Rumble test API (UI thread) ───────────────────────────────────────────────
+
+int input_ds_test_count(void)
+{
+    return DS_TEST_COUNT;
+}
+
+const char *input_ds_test_name(int i)
+{
+    return (i >= 0 && i < DS_TEST_COUNT) ? DS_TESTS[i].name : "";
+}
+
+void input_ds_test_open(InputContext *ctx, bool open)
+{
+    if (!ctx) return;
+    ctx->ds.test_screen = open;
+    if (!open)
+        input_ds_test_stop(ctx);
+}
+
+void input_ds_test_start(InputContext *ctx, int i)
+{
+    if (!ctx || i < 0 || i >= DS_TEST_COUNT) return;
+    DsState *ds = &ctx->ds;
+    pthread_mutex_lock(&ds->mutex);
+    ds->test = i;
+    ds->test_step = 0;
+    ds->test_writes = 0;
+    ds->test_fail_ms = 0;
+    ds->test_off = ds->test_probe = false;
+    ds->test_probe_msg[0] = '\0';
+    get_monotonic(&ds->test_start);
+    ds->test_next = ds->test_end = ds->test_start;
+    bool present = ds->fd >= 0;
+    bool full = ds->enhanced;
+    char path[32];
+    snprintf(path, sizeof(path), "%s", ds->path);
+    if (present) {
+        ds->test_result = DS_TEST_RUNNING;
+        ds_drop_pending(ds);
+        ds->disabled = false;    // a test may write even after a cut-off
+        ds->written = false;     // restarts the "full reports?" timer
+        ds->recent_n = 0;
+    } else {
+        ds->test_result = DS_TEST_NO_PAD;
+    }
+    pthread_mutex_unlock(&ds->mutex);
+    if (present)
+        app_log_always("[RTEST] Starting \"%s\" on %s (controller in %s mode)\n",
+                       DS_TESTS[i].name, path, full ? "full report" : "simple report");
+    else
+        app_log_always("[RTEST] \"%s\": no DualSense raw HID node open\n", DS_TESTS[i].name);
+    ds_signal(ctx);
+}
+
+void input_ds_test_stop(InputContext *ctx)
+{
+    if (!ctx) return;
+    DsState *ds = &ctx->ds;
+    pthread_mutex_lock(&ds->mutex);
+    bool was = ds->test >= 0 && ds->test_result == DS_TEST_RUNNING;
+    unsigned writes = ds->test_writes;
+    int t = ds->test;
+    if (was) {
+        ds->test_result = DS_TEST_STOPPED;
+        get_monotonic(&ds->test_end);
+        ds->test_off = true;
+    }
+    pthread_mutex_unlock(&ds->mutex);
+    if (was) {
+        app_log_always("[RTEST] Stopped \"%s\" after %u reports, controller still talking\n",
+                       DS_TESTS[t].name, writes);
+        ds_signal(ctx);
+    }
+}
+
+void input_ds_test_status(InputContext *ctx, DsTestStatus *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->test = -1;
+    out->ms_since_full = -1;
+    if (!ctx) return;
+    DsState *ds = &ctx->ds;
+    pthread_mutex_lock(&ds->mutex);
+    out->present = ds->fd >= 0;
+    snprintf(out->path, sizeof(out->path), "%s", ds->path);
+    out->full_mode = ds->enhanced;
+    out->full = ds->hid_full;
+    out->simple = ds->hid_simple;
+    out->writes = ds->writes;
+    out->write_errors = ds->write_errors;
+    out->slowest_write_ms = ds->slowest_write_ms;
+    if (ds->hid_full > 0)
+        out->ms_since_full = ms_elapsed(&ds->last_full);
+    out->test = ds->test;
+    out->result = ds->test >= 0 ? ds->test_result : DS_TEST_IDLE;
+    if (ds->test >= 0) {
+        out->elapsed_ms = ds->test_result == DS_TEST_RUNNING
+                        ? ms_elapsed(&ds->test_start)
+                        : ms_between(&ds->test_start, &ds->test_end);
+        out->test_writes = ds->test_writes;
+        out->fail_ms = ds->test_fail_ms;
+        snprintf(out->probe, sizeof(out->probe), "%s", ds->test_probe_msg);
+    }
+    pthread_mutex_unlock(&ds->mutex);
+
+    pthread_mutex_lock(&ctx->state_mutex);
+    out->buttons = ctx->state.buttons;
+    out->lx = ctx->state.left_x;
+    out->ly = ctx->state.left_y;
+    pthread_mutex_unlock(&ctx->state_mutex);
 }
 
 // ── TV remote handler (SDL keyboard events only) ───────────────────────────────
