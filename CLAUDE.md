@@ -134,6 +134,15 @@ Linux `drivers/hid/hid-playstation.c`, SDL `SDL_hidapi_ps5.c`. Writing a
 the TV's generic HID driver can't parse, so evdev goes quiet and input must
 come from hidraw.
 
+## Wanted later: 5.1 surround
+
+Danny would like 5.1 (or whatever the TV can output). chiaki-ng already asks
+for it: the LaunchSpec in the log says `"audioChannels":"5.1"`. Not yet known
+what the PS5 actually sends: `src/audio.c` logs the header
+(`[AUDIO/SS4S] Header: ... ch=`) only at log level info or above. Next steps:
+log that line always, check the channel count, then check SS4S/NDL multichannel
+output and Opus multistream decoding.
+
 ## Other notes and known issues
 
 - **Lag:** the biggest wins are outside the code. Use TV Game Mode / Game
